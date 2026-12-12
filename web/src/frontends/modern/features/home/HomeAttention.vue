@@ -61,33 +61,40 @@ function icon(item: HealthIssue) {
     </p>
     <ul v-if="items.length" class="modern-home-attention">
       <li v-for="item in visibleItems" :key="item.key">
-        <component
-          :is="readonly ? 'div' : RouterLink"
-          :to="readonly ? undefined : { name: 'modern-health', query: { detail: item.key } }"
-          class="modern-home-attention-link"
+        <RouterLink
+          v-slot="{ href, navigate }"
+          :to="{ name: 'modern-health', query: { detail: item.key } }"
+          custom
         >
-          <AppChannelIcon
-            v-if="
-              item.identityType === 'credential' && item.groupID && props.groups.get(item.groupID)
-            "
-            :icon="props.groups.get(item.groupID)!.channelIcon"
-            :mark="props.groups.get(item.groupID)!.channelMark"
-            :name="props.groups.get(item.groupID)!.channelName"
-            :group-name="item.groupName"
-            size="sm"
-          />
-          <AppIcon v-else :icon="icon(item)" size="sm" :class="'is-' + item.severity" />
-          <span class="modern-home-attention-copy">
-            <AppOverflowText class="modern-home-attention-subject" :text="item.name" />
-            <AppOverflowText class="modern-home-attention-detail" :text="item.reason" />
-          </span>
-          <AppIcon
-            v-if="!readonly"
-            :icon="ArrowRight"
-            size="sm"
-            class="modern-home-attention-arrow"
-          />
-        </component>
+          <component
+            :is="readonly ? 'div' : 'a'"
+            :href="readonly ? undefined : href"
+            v-on="readonly ? {} : { click: navigate }"
+            class="modern-home-attention-link"
+          >
+            <AppChannelIcon
+              v-if="
+                item.identityType === 'credential' && item.groupID && props.groups.get(item.groupID)
+              "
+              :icon="props.groups.get(item.groupID)!.channelIcon"
+              :mark="props.groups.get(item.groupID)!.channelMark"
+              :name="props.groups.get(item.groupID)!.channelName"
+              :group-name="item.groupName"
+              size="sm"
+            />
+            <AppIcon v-else :icon="icon(item)" size="sm" :class="'is-' + item.severity" />
+            <span class="modern-home-attention-copy">
+              <AppOverflowText class="modern-home-attention-subject" :text="item.name" />
+              <AppOverflowText class="modern-home-attention-detail" :text="item.reason" />
+            </span>
+            <AppIcon
+              v-if="!readonly"
+              :icon="ArrowRight"
+              size="sm"
+              class="modern-home-attention-arrow"
+            />
+          </component>
+        </RouterLink>
       </li>
     </ul>
   </AppPanel>

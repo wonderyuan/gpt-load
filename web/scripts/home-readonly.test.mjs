@@ -167,7 +167,10 @@ test('changed homepage templates compile and readonly controls remain separate f
   assert.match(connection, /<AppCopyValue\s+v-if="!readonly"/u)
   assert.match(read('ConnectTerminal.vue'), /<AppCopyValue\s+v-if="!readonly"/u)
   assert.match(read('HomeAccounts.vue'), /<CredentialDisplay[\s\S]*v-if="readonly"/u)
-  assert.match(read('HomeAttention.vue'), /readonly \? 'div' : RouterLink/u)
+  const attention = read('HomeAttention.vue')
+  assert.match(attention, /readonly \? 'div' : 'a'/u)
+  assert.match(attention, /readonly \? undefined : href/u)
+  assert.match(attention, /readonly \? \{\} : \{ click: navigate \}/u)
   const navigation = readFileSync(
     new URL('../src/frontends/modern/app/navigation.ts', import.meta.url),
     'utf8',
