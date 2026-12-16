@@ -198,16 +198,31 @@ func TestManualUpstreamQuotaRefreshPublishesBeforeAdminResponse(t *testing.T) {
 	if result := performHomeRequest(engine, "/api/fork/key-quotas", authTestKey); result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"limit_usd":"90"`) {
 		t.Fatalf("Key quota overview not immediately updated: %d", result.Code)
 	}
+	window = forkCycleWindow("provider-window", 18000, end.Add(35*time.Second).UnixMilli(), .50)
+	now = now.Add(time.Minute)
+	sync(http.StatusOK, `"upstream_quota_refresh":"recalculated"`)
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "current" || got.EffectiveLimitNanoUSD != 36_000_000_000 ||
+		got.UsedNanoUSD != 2_000_000_000 || got.WindowEndsAtMS == nil || *got.WindowEndsAtMS != end.UnixMilli() || got.WindowGeneration != ticket.Rules[0].WindowGeneration {
+		t.Fatalf("same-cycle reset jitter did not preserve the existing ledger anchor: %#v", got)
+	}
+	window = forkCycleWindow("provider-window", 18000, end.Add(75*time.Second).UnixMilli(), .75)
+	now = now.Add(time.Minute)
+	sync(http.StatusOK, `"upstream_quota_refresh":"recalculated"`)
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "last_trusted:overlapping_window" || got.EffectiveLimitNanoUSD != 36_000_000_000 ||
+		got.UsedNanoUSD != 2_000_000_000 || got.WindowEndsAtMS == nil || *got.WindowEndsAtMS != end.UnixMilli() {
+		t.Fatalf("larger overlap was incorrectly accepted or accumulated across observations: %#v", got)
+	}
+	window = forkCycleWindow("provider-window", 18000, end.UnixMilli(), .50)
 	partial, quotaObserved = true, false
 	now = now.Add(time.Minute)
 	sync(http.StatusOK, `"last_error_code":"observation_partial"`)
-	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.EffectiveLimitNanoUSD != 90_000_000_000 || got.UpstreamView.Status != "last_trusted:partial_observation" {
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.EffectiveLimitNanoUSD != 36_000_000_000 || got.UpstreamView.Status != "last_trusted:partial_observation" {
 		t.Fatalf("incomplete sync changed usable trusted quota: %#v", got)
 	}
 	fail = true
 	now = now.Add(time.Minute)
 	sync(http.StatusBadGateway, `"code":"BAD_GATEWAY"`)
-	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.EffectiveLimitNanoUSD != 90_000_000_000 || got.UpstreamView.Status != "last_trusted:partial_observation" {
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.EffectiveLimitNanoUSD != 36_000_000_000 || got.UpstreamView.Status != "last_trusted:partial_observation" {
 		t.Fatalf("failed sync overwrote the previous budget: %#v", got)
 	}
 	fail, partial, quotaObserved = false, false, true

@@ -242,16 +242,18 @@ func (s *Service) recalculateUpstreamQuotas(ctx context.Context, target observat
 		if err := s.db.WithContext(ctx).Select("id", "identity_fingerprint").Where("id = ?", source.CredentialID).Find(&credential).Error; err != nil {
 			return false, false, err
 		}
-		sample, status := upstreamQuotaWindow(observation, credential, source, s.now().UnixMilli())
+		checkedAtMS := s.now().UnixMilli()
+		sample, status := upstreamQuotaWindow(observation, credential, source, checkedAtMS)
+		aligned := status == "" && (sample.endMS == budget.EndsAtMS || upstreamQuotaSameActiveAnchor(budget, sample, checkedAtMS))
 		overlappingReset, err := upstreamBudgetResetPending(s.db.WithContext(ctx), source, budget.ObservedAtMS)
 		if err != nil {
 			return false, false, err
 		}
-		if !budget.Suspended && budget.TotalNanoUSD == 0 && !budget.Exhausted && status == "" &&
-			sample.observedAtMS >= budget.ObservedAtMS && sample.endMS == budget.EndsAtMS && !overlappingReset {
+		if !budget.Suspended && budget.TotalNanoUSD == 0 && !budget.Exhausted && aligned &&
+			sample.observedAtMS >= budget.ObservedAtMS && !overlappingReset {
 			continue
 		}
-		if status != "" || sample.version != budget.ObservationVersion || sample.observedAtMS != budget.ObservedAtMS || sample.endMS != budget.EndsAtMS || overlappingReset {
+		if !aligned || sample.version != budget.ObservationVersion || sample.observedAtMS != budget.ObservedAtMS || overlappingReset {
 			if target.credentialID != 0 {
 				return false, true, nil
 			}
@@ -353,11 +355,15 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 		}
 		return fallback("no_new_observation"), nil
 	}
-	if old.EndsAtMS != 0 && sample.endMS != old.EndsAtMS && sample.startMS < old.EndsAtMS {
+	sameWindow := sample.endMS == old.EndsAtMS || upstreamQuotaSameActiveAnchor(old, sample, nowMS)
+	if old.EndsAtMS != 0 && !sameWindow && sample.startMS < old.EndsAtMS {
 		return fallback("overlapping_window"), nil
 	}
 	current := accessquota.UpstreamBudget{StartedAtMS: sample.startMS, EndsAtMS: sample.endMS, ObservedAtMS: sample.observedAtMS,
 		ObservationVersion: sample.version, UpdatedAtMS: nowMS}
+	if sameWindow {
+		current.StartedAtMS, current.EndsAtMS = old.StartedAtMS, old.EndsAtMS
+	}
 	providerExhausted := sample.window.State == "exhausted" || sample.window.Utilization != nil && *sample.window.Utilization == 1
 	if sample.window.Unit == "usd" {
 		_, _, remaining, valid := forkAccountProviderUSD(sample.window)
@@ -365,16 +371,16 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 	}
 	if providerExhausted {
 		current.Exhausted, current.Status = true, "upstream_exhausted"
-		if old.EndsAtMS == sample.endMS && !old.Suspended {
+		if sameWindow && !old.Suspended {
 			current.TotalNanoUSD, current.Estimated = old.TotalNanoUSD, old.Estimated
 		}
 		return current, nil
 	}
-	if sample.endMS == old.EndsAtMS {
+	if sameWindow {
 		old.Exhausted = false
 	}
 	insufficient := func(status string) accessquota.UpstreamBudget {
-		if old.EndsAtMS == sample.endMS && old.TotalNanoUSD > 0 && !old.Suspended {
+		if sameWindow && old.TotalNanoUSD > 0 && !old.Suspended {
 			return upstreamQuotaFallback(old, nowMS, status)
 		}
 		current.Status = status
@@ -407,6 +413,11 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 	}
 	current.TotalNanoUSD, current.Estimated, current.Status = total, estimate.Estimated, "current"
 	return current, nil
+}
+
+func upstreamQuotaSameActiveAnchor(budget accessquota.UpstreamBudget, sample upstreamQuotaSample, nowMS int64) bool {
+	return budget.StartedAtMS > 0 && budget.StartedAtMS <= sample.observedAtMS && sample.observedAtMS < budget.EndsAtMS && nowMS < budget.EndsAtMS &&
+		quotaResetSameAnchor(budget.StartedAtMS, sample.startMS) && quotaResetSameAnchor(budget.EndsAtMS, sample.endMS)
 }
 
 func upstreamQuotaFallback(old accessquota.UpstreamBudget, nowMS int64, status string) accessquota.UpstreamBudget {
