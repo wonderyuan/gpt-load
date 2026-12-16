@@ -394,7 +394,7 @@ func (s *Service) writeGroupConfigLocked(
 			if errors.Is(err, automodel.ErrInvalidConfig) || errors.Is(err, jev.ErrInvalidConfig) || errors.Is(err, requestaudit.ErrInvalidConfig) {
 				return app_errors.ErrValidation
 			}
-			return err
+			return mapUpstreamQuotaConfigError(err)
 		}
 		priceTable, err := loadPriceTable(ctx, tx)
 		if err != nil {
@@ -452,7 +452,7 @@ func (s *Service) writeConfig(
 			return err
 		}
 		if _, err := state.Compile(input); err != nil {
-			return err
+			return mapUpstreamQuotaConfigError(err)
 		}
 		return nil
 	})

@@ -1,6 +1,8 @@
 package requestlog
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,6 +13,52 @@ import (
 	"gpt-load/internal/telemetry"
 	"gpt-load/internal/usage"
 )
+
+func TestQueryCredentialWindowUsageRequiresUnadjustedUSD(t *testing.T) {
+	db := openRequestLogQueryDB(t)
+	service := newRequestLogTestService(db)
+	now := time.Date(2026, time.August, 14, 12, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return now }
+	encode := func(multiplier pricing.PriceMultiplier) models.JSON {
+		encoded, err := json.Marshal(pricing.Receipt{SchemaVersion: 5, Currency: "USD", TotalNanoUSD: 200,
+			PriceMultipliers: &pricing.PriceMultipliers{Group: pricing.DefaultPriceMultiplier, AccessKey: multiplier}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+	for index := range 10 {
+		id := fmt.Sprintf("00000000-0000-4000-8000-000000000%03d", index)
+		row := requestLogWindowRow(id, 31, now.Add(-30*time.Minute), 100)
+		row.EstimatedCostNanoUSD = 200
+		createRequestLogQueryRow(t, db, row)
+		attempt := models.RequestLogAttempt{RequestID: id, Sequence: 1, CompletedAtMS: row.CompletedAtMS,
+			GroupID: row.GroupID, ChannelID: row.ChannelID, CredentialID: row.CredentialID,
+			FailureCategory: "ok", Action: "terminate", PricingReceipt: encode(pricing.DefaultPriceMultiplier)}
+		if err := db.Create(&attempt).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := CredentialWindowUsageQuery{CredentialID: 31, FromMS: now.Add(-time.Hour).UnixMilli(),
+		ToMS: now.UnixMilli(), Source: CredentialWindowUsageSourceRequestLogs, RequireUnadjustedUSD: true}
+	first, err := service.QueryCredentialWindowUsage(t.Context(), query)
+	if err != nil || !first.DataComplete || first.EstimatedCostNanoUSD != 2_000 {
+		t.Fatalf("compatible receipts: %#v, %v", first, err)
+	}
+	if err := db.Model(&models.RequestLogAttempt{}).Where("request_id = ?", "00000000-0000-4000-8000-000000000000").
+		Update("pricing_receipt", encode(pricing.DefaultPriceMultiplier*2)).Error; err != nil {
+		t.Fatal(err)
+	}
+	changed, err := service.QueryCredentialWindowUsage(t.Context(), query)
+	if err != nil || changed.DataComplete {
+		t.Fatalf("adjusted receipt must reject the window: %#v, %v", changed, err)
+	}
+	query.RequireUnadjustedUSD = false
+	unchanged, err := service.QueryCredentialWindowUsage(t.Context(), query)
+	if err != nil || !unchanged.DataComplete || unchanged.EstimatedCostNanoUSD != first.EstimatedCostNanoUSD {
+		t.Fatalf("ordinary aggregate changed: %#v, %v", unchanged, err)
+	}
+}
 
 func TestQueryCredentialWindowUsageUsesExactRequestLogsForShortWindow(t *testing.T) {
 	db := openRequestLogQueryDB(t)

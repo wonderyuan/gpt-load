@@ -135,7 +135,16 @@ export interface AccountQuotaItem {
   resetTypes?: ResetCreditKind[]
   credential: AccountQuotaCredential
   cycleEstimates?: AccountCycleEstimate[]
+  upstreamQuotaPools?: UpstreamQuotaPool[]
   autoResetCredit?: AutoResetCreditStatus
+}
+interface UpstreamQuotaPool {
+  windowID: string
+  sourceID?: string
+  windowSeconds: number
+  unit: AccountCycleEstimate['unit']
+  assignedPPM: number
+  bufferPPM: number
 }
 export interface AccountQuotaPage {
   observedAt: number
@@ -148,11 +157,13 @@ export async function getAccountQuotas(
   client: ApiClient,
   page: number,
   signal: AbortSignal,
+  groupID?: number,
 ): Promise<AccountQuotaPage> {
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(accountQuotasPageSize),
   })
+  if (groupID !== undefined) params.set('group_id', String(groupID))
   const data = record(await client.request(`/api/fork/account-quotas?${params}`, { signal }))
   const result: AccountQuotaPage = {
     observedAt: integer(data.observed_at_ms),
@@ -190,6 +201,17 @@ export async function getAccountQuotas(
             }),
         credential,
         cycleEstimates,
+        upstreamQuotaPools: list(item.upstream_quota_pools ?? []).map((value) => {
+          const pool = record(value)
+          return {
+            windowID: text(pool.window_id),
+            sourceID: pool.source_id === undefined ? undefined : text(pool.source_id),
+            windowSeconds: integer(pool.window_seconds, 1),
+            unit: oneOf(pool.unit, ['usd', 'glm_coding_credits']),
+            assignedPPM: integer(pool.assigned_ppm),
+            bufferPPM: integer(pool.buffer_ppm),
+          }
+        }),
         ...(item.auto_reset_credit === undefined
           ? {}
           : { autoResetCredit: readAutoResetCreditStatus(item.auto_reset_credit) }),

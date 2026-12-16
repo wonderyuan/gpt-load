@@ -275,6 +275,8 @@ export default {
       rpmPlaceholder: 'Leave blank for unlimited',
       rpmDescription: 'Use a non-negative whole number. 0 means unlimited.',
       costLimits: {
+        dynamicReadOnly:
+          'This key uses an upstream percentage. Edit its quota rules in the modern interface.',
         enableTotal: 'Enable total limit',
         enablePeriodic: 'Enable periodic limits',
         totalDescription:

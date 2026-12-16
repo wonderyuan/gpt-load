@@ -17,8 +17,24 @@ export interface CostRule {
   kind: 'total' | 'periodic'
   limit_usd: string
   period_seconds?: number
+  upstream?: UpstreamAllocation
 }
-export interface CostWindow extends CostRule {
+export interface UpstreamAllocation {
+  group_id: number
+  credential_id: number
+  window_id: string
+  source_id?: string
+  unit: 'usd' | 'glm_coding_credits'
+  share_ppm: number
+}
+export interface UpstreamStatus {
+  status: string
+  observed_at_ms?: number
+  updated_at_ms?: number
+  estimated: boolean
+}
+export interface CostWindow extends Omit<CostRule, 'upstream'> {
+  upstream?: UpstreamStatus
   id: number
   used_usd: string
   remaining_usd: string
@@ -90,6 +106,26 @@ const decimal = (value: unknown) => {
   if (!/^(0|[1-9]\d*)(\.\d{1,9})?$/.test(result)) throw new InvalidResponseError()
   return result
 }
+export function readUpstreamStatus(value: unknown): UpstreamStatus {
+  const row = record(value)
+  return {
+    status: text(row.status),
+    ...(row.observed_at_ms === undefined ? {} : { observed_at_ms: integer(row.observed_at_ms) }),
+    ...(row.updated_at_ms === undefined ? {} : { updated_at_ms: integer(row.updated_at_ms) }),
+    estimated: boolean(row.estimated),
+  }
+}
+function readAllocation(value: unknown): UpstreamAllocation {
+  const row = record(value)
+  return {
+    group_id: integer(row.group_id, 1),
+    credential_id: integer(row.credential_id, 1),
+    window_id: text(row.window_id),
+    ...(row.source_id === undefined ? {} : { source_id: text(row.source_id) }),
+    unit: oneOf(row.unit, ['usd', 'glm_coding_credits']),
+    share_ppm: integer(row.share_ppm),
+  }
+}
 function readRule(value: unknown): CostRule {
   const row = record(value)
   const kind = oneOf(row.kind, ['total', 'periodic'] as const)
@@ -98,13 +134,16 @@ function readRule(value: unknown): CostRule {
     kind,
     limit_usd: decimal(row.limit_usd),
     ...(kind === 'periodic' ? { period_seconds: integer(row.period_seconds, 60) } : {}),
+    ...(row.upstream === undefined ? {} : { upstream: readAllocation(row.upstream) }),
   }
 }
 function readWindow(value: unknown): CostWindow {
   const row = record(value)
+  const { upstream, ...definition } = row
   return {
-    ...readRule(row),
+    ...readRule(definition),
     id: integer(row.id, 1),
+    upstream: upstream === undefined ? undefined : readUpstreamStatus(upstream),
     used_usd: decimal(row.used_usd),
     remaining_usd: decimal(row.remaining_usd),
     status: oneOf(row.status, ['available', 'inactive', 'exhausted'] as const),

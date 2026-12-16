@@ -319,7 +319,7 @@ func queryCompileRows(ctx context.Context, db *gorm.DB) (compileRows, error) {
 		return compileRows{}, fmt.Errorf("query access keys: %w", err)
 	}
 	if err := db.
-		Select("id", "access_key_id", "kind", "limit_nano_usd", "period_seconds", "rule_revision").
+		Select("id", "access_key_id", "kind", "limit_nano_usd", "period_seconds", "rule_revision", "upstream_allocation").
 		Order("access_key_id ASC, id ASC").
 		Find(&rows.costLimitRules).Error; err != nil {
 		return compileRows{}, fmt.Errorf("query access key cost limit rules: %w", err)
@@ -843,10 +843,11 @@ func mapAccessKeys(
 ) ([]state.AccessKeyConfig, error) {
 	rulesByAccessKey := make(map[uint][]accessquota.Rule)
 	for _, row := range costLimitRows {
-		rulesByAccessKey[row.AccessKeyID] = append(rulesByAccessKey[row.AccessKeyID], accessquota.Rule{
-			ID: row.ID, Revision: row.RuleRevision, Kind: accessquota.Kind(row.Kind),
-			LimitNanoUSD: row.LimitNanoUSD, PeriodSeconds: row.PeriodSeconds,
-		})
+		rule, err := AccessQuotaRule(row)
+		if err != nil {
+			return nil, err
+		}
+		rulesByAccessKey[row.AccessKeyID] = append(rulesByAccessKey[row.AccessKeyID], rule)
 	}
 	result := make([]state.AccessKeyConfig, 0, len(rows))
 	for _, row := range rows {
@@ -875,6 +876,16 @@ func mapAccessKeys(
 		})
 	}
 	return result, nil
+}
+
+func AccessQuotaRule(row models.AccessKeyCostLimitRule) (accessquota.Rule, error) {
+	rule := accessquota.Rule{ID: row.ID, Revision: row.RuleRevision, Kind: accessquota.Kind(row.Kind), LimitNanoUSD: row.LimitNanoUSD, PeriodSeconds: row.PeriodSeconds}
+	if row.UpstreamAllocation != nil {
+		if err := json.Unmarshal([]byte(*row.UpstreamAllocation), &rule.Upstream); err != nil || !rule.Upstream.Enabled() {
+			return rule, fmt.Errorf("invalid upstream allocation for access quota rule %d", row.ID)
+		}
+	}
+	return rule, nil
 }
 
 func queryCostLimitStates(

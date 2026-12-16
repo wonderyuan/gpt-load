@@ -85,6 +85,9 @@ func hasAutoModelCandidates(snapshot *state.ConfigSnapshot, query scheduler.Quer
 }
 
 func (handler *Handler) prepareAutoModel(ctx context.Context, snapshot *state.ConfigSnapshot, key state.AccessKeyView, selectedDialect dialect.Dialect, parsed *dialect.ParsedRequest, metadata dialect.RequestMetadata, bound *automodel.Selection, admit func() *reason, executionQueries ...scheduler.Query) (*dialect.ParsedRequest, dialect.RequestMetadata, *automodel.Decision, *reason) {
+	if key.UpstreamQuotaSource().CredentialID != 0 {
+		return parsed, metadata, nil, &reasonAutoModelForbidden
+	}
 	entry, exists := snapshot.AutoModels.Lookup(optionalModelValue(metadata.Model))
 	if !exists || !entry.Enabled || !snapshot.AutoModels.Enabled() {
 		return parsed, metadata, nil, &reasonAutoModelUnavailable

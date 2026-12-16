@@ -39,6 +39,8 @@ registerHooks({
 const data = await import('../src/frontends/modern/features/account-quotas/data.ts')
 const presentation =
   await import('../src/frontends/modern/features/groups/credential-presentation.ts')
+const upstreamQuotaPresentation =
+  await import('../src/frontends/modern/features/access-keys/upstream-quota-presentation.ts')
 const now = Date.now()
 const passthrough = (_, { slots }) => slots.default?.()
 const modules = {
@@ -59,6 +61,7 @@ const modules = {
     AppProgressBar: () => null,
   },
   '@modern/components/ui/clock': { useClock: () => vue.ref(now) },
+  '@modern/features/access-keys/upstream-quota-presentation': upstreamQuotaPresentation,
   '@modern/features/groups/credential-presentation': presentation,
   './data': data,
 }

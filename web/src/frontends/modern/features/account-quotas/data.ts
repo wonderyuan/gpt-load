@@ -234,6 +234,7 @@ export function keyResetRuleIDs(item: KeyQuotaItem, periods: readonly number[]):
     .filter(
       (rule) =>
         rule.kind === 'periodic' &&
+        !rule.percentage &&
         keyResetPeriods.some((seconds) => seconds === rule.periodSeconds) &&
         periods.includes(rule.periodSeconds!),
     )
@@ -259,7 +260,7 @@ export function keyQuotaState(
     !window ||
     rule.kind !== window.kind ||
     rule.periodSeconds !== window.periodSeconds ||
-    quotaNano(rule.limitUSD) !== quotaNano(window.limitUSD)
+    (!rule.percentage && quotaNano(rule.limitUSD) !== quotaNano(window.limitUSD))
   )
     return 'unknown'
   if (window.endsAt !== null && window.endsAt <= now) return 'expired'

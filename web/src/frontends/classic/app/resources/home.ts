@@ -12,7 +12,7 @@ import { knownAccessProtocols } from '@/api/control/protocols'
 import { InvalidResponseError } from '@shared/http/errors'
 import { controlQueryKeys } from '@/app/query-keys'
 
-import { projectAccessKeyCollectionItem } from './access-keys'
+import { projectSelfAccessKeyCollectionItem } from './access-keys'
 import type { ChannelCapabilitiesDto } from './channels'
 import { projectCredentialItem } from './credentials'
 
@@ -287,7 +287,7 @@ export function projectHomeBase(value: unknown): HomeBaseDto {
     current_access_key:
       record.current_access_key === null
         ? null
-        : projectAccessKeyCollectionItem(record.current_access_key),
+        : projectSelfAccessKeyCollectionItem(record.current_access_key),
   }
 }
 

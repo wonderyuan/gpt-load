@@ -19,6 +19,7 @@ import (
 	"gpt-load/internal/platform/response"
 	"gpt-load/internal/pricing"
 	"gpt-load/internal/state"
+	stateloader "gpt-load/internal/state/loader"
 	"gpt-load/internal/storage/models"
 )
 
@@ -107,6 +108,17 @@ func (s *Server) handleForkKeyQuotas(c *gin.Context) {
 		writeServiceError(c, "fork_key_quotas", err)
 		return
 	}
+	if viewer, shared := currentAccessKeyID(c); shared {
+		for index := range result.Items {
+			item := &result.Items[index]
+			item.CostLimitRules = costLimitDefinitionsFromStatus(item.CostLimitStatus)
+			if item.ID != viewer {
+				for ruleIndex := range item.CostLimitStatus.Rules {
+					item.CostLimitStatus.Rules[ruleIndex].Upstream = nil
+				}
+			}
+		}
+	}
 	response.SuccessI18n(c, "common.success", result)
 }
 
@@ -172,7 +184,7 @@ func (s *Service) readForkKeyQuotas(ctx context.Context, query forkKeyQuotaQuery
 			if len(ids) == 0 {
 				return nil
 			}
-			return tx.Select("id", "access_key_id", "kind", "limit_nano_usd", "period_seconds", "rule_revision").Where("access_key_id IN ?", ids).
+			return tx.Select("id", "access_key_id", "kind", "limit_nano_usd", "period_seconds", "rule_revision", "upstream_allocation").Where("access_key_id IN ?", ids).
 				Order("access_key_id ASC, CASE WHEN kind = 'total' THEN 0 ELSE 1 END ASC, period_seconds ASC, id ASC").Find(&rules).Error
 		})
 		if readErr != nil {
@@ -185,10 +197,15 @@ func (s *Service) readForkKeyQuotas(ctx context.Context, query forkKeyQuotaQuery
 			return false
 		}
 		rulesByKey := make(map[uint][]accessquota.Rule)
+		storedRulesByKey := make(map[uint][]models.AccessKeyCostLimitRule)
 		for _, row := range rules {
-			rulesByKey[row.AccessKeyID] = append(rulesByKey[row.AccessKeyID], accessquota.Rule{
-				ID: row.ID, Revision: row.RuleRevision, Kind: accessquota.Kind(row.Kind), LimitNanoUSD: row.LimitNanoUSD, PeriodSeconds: row.PeriodSeconds,
-			})
+			rule, err := stateloader.AccessQuotaRule(row)
+			if err != nil {
+				readErr = err
+				return false
+			}
+			rulesByKey[row.AccessKeyID] = append(rulesByKey[row.AccessKeyID], rule)
+			storedRulesByKey[row.AccessKeyID] = append(storedRulesByKey[row.AccessKeyID], row)
 		}
 		for _, row := range rows {
 			metadata, err := mapAccessKeyMetadataRow(row.Metadata)
@@ -220,7 +237,7 @@ func (s *Service) readForkKeyQuotas(ctx context.Context, query forkKeyQuotaQuery
 				GroupIDs: slices.Clone(metadata.Filters.Groups), PotentialGroupIDs: sortedForkQuotaGroupIDs(potential),
 				EffectiveGroupIDs: sortedForkQuotaGroupIDs(accessibleHomeGroups(snapshot, key)),
 				Accounting:        forkKeyQuotaAccounting(potential, configured, accountingKnown, key),
-				CostLimitRules:    costLimitDefinitionsFromStatus(status), CostLimitStatus: status,
+				CostLimitRules:    mapAccessKeyCostLimitRules(storedRulesByKey[metadata.ID]), CostLimitStatus: status,
 			}
 			result.Items = append(result.Items, item)
 		}

@@ -259,9 +259,13 @@ func (iterator *Iterator) withWeightedPool(candidates *candidatePool, modes []ch
 		}
 	}
 	excluded := func(id uint) bool { _, tried := iterator.tried[id]; return tried }
+	bound := iterator.query.AccessKey.UpstreamQuotaSource()
 	consume := func(pool []state.CredentialMeta) {
 		weighted := make([]weightedCredential, 0, len(pool))
 		for _, credential := range pool {
+			if !bound.Allows(credential.GroupID, credential.ID, credential.IdentityGeneration) {
+				continue
+			}
 			if iterator.allowedCredentialIDs != nil {
 				if _, ok := iterator.allowedCredentialIDs[credential.ID]; !ok {
 					continue

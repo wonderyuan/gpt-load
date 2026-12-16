@@ -13,6 +13,7 @@ import {
 import type { KeyResetState } from './use-account-quotas'
 import { useClock } from '@modern/components/ui/clock'
 import { credentialTime, quotaPeriod } from '@modern/features/groups/credential-presentation'
+import { upstreamQuotaState } from '@modern/features/access-keys/upstream-quota-presentation'
 import {
   keyAmount,
   keyDisplayEntries,
@@ -76,7 +77,8 @@ const used = (entry: KeyQuotaEntry) =>
   keyQuotaValuesAvailable(entry, now.value) ? entry.window?.usedUSD : undefined
 const remaining = (entry: KeyQuotaEntry) =>
   keyQuotaValuesAvailable(entry, now.value) ? entry.window?.remainingUSD : undefined
-const limit = (entry: KeyQuotaEntry) => entry.rule?.limitUSD ?? entry.window?.limitUSD
+const limit = (entry: KeyQuotaEntry) =>
+  entry.window?.limitUSD ?? (entry.rule?.percentage ? undefined : entry.rule?.limitUSD)
 function exactValue(entry: KeyQuotaEntry): string | undefined {
   const value = used(entry)
   return value === undefined
@@ -170,6 +172,9 @@ function tone(window?: KeyQuotaWindow): 'neutral' | 'success' | 'warning' | 'dan
             t('accountQuotas.keyWindowState.' + keyQuotaState(entry, now))
           }}</span>
         </div>
+        <p v-if="entry.window?.upstream" class="modern-key-quota-note">
+          {{ t(upstreamQuotaState(entry.window.upstream.status)) }}
+        </p>
         <AppProgressBar
           v-if="percent(entry) !== undefined"
           :label="title(entry) + ' · ' + t('accountQuotas.used')"

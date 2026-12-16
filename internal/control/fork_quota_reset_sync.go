@@ -103,7 +103,7 @@ func (s *Service) quotaResetKeyIDs(event quotaResetEvent, allowlist []uint) []ui
 			continue
 		}
 		for _, rule := range key.CostLimitRules {
-			if rule.Kind == accessquota.KindPeriodic && rule.PeriodSeconds == event.Period {
+			if rule.Kind == accessquota.KindPeriodic && !rule.Upstream.Enabled() && rule.PeriodSeconds == event.Period {
 				ids = append(ids, id)
 				break
 			}
@@ -281,7 +281,11 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 			}
 			definitions := make([]accessquota.Rule, 0, len(rows))
 			for _, row := range rows {
-				definitions = append(definitions, accessquota.Rule{ID: row.ID, Revision: row.RuleRevision, Kind: accessquota.Kind(row.Kind), LimitNanoUSD: row.LimitNanoUSD, PeriodSeconds: row.PeriodSeconds})
+				rule, err := stateloader.AccessQuotaRule(row)
+				if err != nil {
+					return err
+				}
+				definitions = append(definitions, rule)
 			}
 			if !slices.Equal(definitions, view.CostLimitRules) {
 				return errors.New("quota reset rule configuration mismatch")
@@ -303,7 +307,7 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 				if native.Rule != rule {
 					return errors.New("quota reset runtime definition mismatch")
 				}
-				if rule.Kind != accessquota.KindPeriodic || rule.PeriodSeconds != event.Period {
+				if rule.Kind != accessquota.KindPeriodic || rule.Upstream.Enabled() || rule.PeriodSeconds != event.Period {
 					continue
 				}
 				// Cross-source dedup is physical-window based, not 'usage == 0'. Never clear

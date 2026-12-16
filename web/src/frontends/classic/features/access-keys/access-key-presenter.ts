@@ -17,6 +17,7 @@ export interface AccessKeyPresentation {
   limits: readonly string[]
   quotaExhausted: boolean
   costLimitRuleCount: number
+  canResetCostLimit: boolean
   lastRequestAt: number | null
 }
 
@@ -83,6 +84,7 @@ function presentAccessKeyWithGroupNames(
     ],
     quotaExhausted: accessKey.cost_limit_status?.allowed === false,
     costLimitRuleCount: accessKey.cost_limit_rules.length,
+    canResetCostLimit: accessKey.cost_limit_rules.some((rule) => !rule.upstream),
     lastRequestAt: accessKey.last_request_at_ms,
   }
 }

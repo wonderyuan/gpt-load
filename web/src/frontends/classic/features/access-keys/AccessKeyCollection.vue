@@ -343,7 +343,7 @@ watch(
               {{ t('accessKeys.distribution.clone') }}
             </button>
             <button
-              v-if="record.costLimitRuleCount > 0"
+              v-if="record.canResetCostLimit"
               type="button"
               @click="runMenuAction(record.id, 'reset')"
             >

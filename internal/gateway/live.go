@@ -56,6 +56,10 @@ func (handler *Handler) ConfigureCodexLive(opener execution.LiveOpener, settings
 func (handler *Handler) handleCodexLive(c *gin.Context, request *dataPlaneRequestContext) {
 	switch request.selectedRoute.Kind {
 	case endpointLiveCreate:
+		if request.accessKey.UpstreamQuotaSource().CredentialID != 0 {
+			_ = handler.writeReason(c, reasonLiveUnavailable)
+			return
+		}
 		handler.createCodexLive(c, request)
 	case endpointLiveSideband:
 		handler.connectCodexLive(c, request)

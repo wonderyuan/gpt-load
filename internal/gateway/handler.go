@@ -459,6 +459,10 @@ func (handler *Handler) Handle(ginContext *gin.Context) {
 		return
 	}
 	if requestContext.selectedRoute.Kind == endpointMistralRealtime {
+		if requestContext.accessKey.UpstreamQuotaSource().CredentialID != 0 {
+			_ = handler.writeReason(ginContext, reasonEndpointNotFound)
+			return
+		}
 		handler.handleMistralRealtime(ginContext, requestContext)
 		return
 	}
@@ -646,6 +650,10 @@ func (handler *Handler) Handle(ginContext *gin.Context) {
 			return
 		}
 		handler.completeReason(ginContext, recorder, reasonInvalidProtocolRequest)
+		return
+	}
+	if accessKey.UpstreamQuotaSource().CredentialID != 0 && !metadata.ObserveUsage {
+		handler.completeReason(ginContext, recorder, reasonEndpointNotFound)
 		return
 	}
 	model := ""

@@ -126,6 +126,64 @@ func TestHandlerTotalQuotaBlockIsNotRetryableAndReturnsEveryBlocker(t *testing.T
 	}
 }
 
+func TestHandlerUpstreamQuotaShrinkAndRecoveryPinsCredential(t *testing.T) {
+	forwarder := &scriptedForwarder{results: []UpstreamResult{{StatusCode: http.StatusOK,
+		Header: make(http.Header), Body: []byte(`{"ok":true}`), RequestWritten: true}}}
+	engine, handler, manager, registry := newRequestLogHandlerTestRuntime(
+		t, forwarder, &recordingAccessKeyRPMLimiter{}, &recordingRequestLogSink{}, "sk-first", "sk-bound",
+	)
+	ref, found := registry.CredentialRef(2)
+	if !found {
+		t.Fatal("missing bound fixture credential")
+	}
+	source := accessquota.UpstreamSource{GroupID: ref.GroupID, CredentialID: ref.ID, Identity: ref.IdentityGeneration,
+		Account: "test-account", WindowID: "test-cycle", Unit: "usd", PeriodSeconds: 600}
+	rule := accessquota.Rule{ID: 89, Revision: 1, Kind: accessquota.KindPeriodic, LimitNanoUSD: 10, PeriodSeconds: 600,
+		Upstream: accessquota.UpstreamAllocation{Source: source, SharePPM: 900_000}}
+	input := gatewayAccessQuotaCompileInput(handler, []accessquota.Rule{rule})
+	input.AccessKeys[0].Filters.Groups = map[uint]struct{}{source.GroupID: {}}
+	input.Credentials = append(input.Credentials, state.CredentialConfig{ID: ref.ID, GroupID: ref.GroupID,
+		Status: state.CredentialStatusActive, Version: ref.Version, IdentityGeneration: ref.IdentityGeneration, Fingerprint: "credential-2"})
+	if _, err := manager.Publish(input); err != nil {
+		t.Fatal(err)
+	}
+	runtime := accessquota.NewRuntime()
+	if err := runtime.Reconcile(map[uint][]accessquota.Rule{1: {rule}}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(6_000, 0)
+	now := start.Add(time.Minute)
+	handler.now = func() time.Time { return now }
+	handler.accessQuota = runtime
+	publish := func(total int64) {
+		runtime.PublishUpstreamBudgets(map[accessquota.UpstreamSource]accessquota.UpstreamBudget{source: {
+			StartedAtMS: start.UnixMilli(), EndsAtMS: start.Add(10 * time.Minute).UnixMilli(), TotalNanoUSD: total,
+		}})
+	}
+	publish(100)
+	ticket, decision := runtime.Admit(1, now)
+	if !decision.Allowed {
+		t.Fatal(decision)
+	}
+	runtime.Complete(ticket, 50)
+	request := func() *httptest.ResponseRecorder {
+		input := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o"}`))
+		input.Header.Set("Authorization", "Bearer gl-client")
+		result := httptest.NewRecorder()
+		engine.ServeHTTP(result, input)
+		return result
+	}
+	publish(40)
+	if result := request(); result.Code != http.StatusTooManyRequests ||
+		!strings.Contains(result.Body.String(), `"code":"access_key_cost_limit_exceeded"`) || len(forwarder.inputs) != 0 {
+		t.Fatalf("shrunk budget returned %d: %s (%d forwarded)", result.Code, result.Body, len(forwarder.inputs))
+	}
+	publish(100)
+	if result := request(); result.Code != http.StatusOK || len(forwarder.inputs) != 1 || forwarder.inputs[0].APIKey != "sk-bound" {
+		t.Fatalf("recovered budget returned %d: %s (%d forwarded)", result.Code, result.Body, len(forwarder.inputs))
+	}
+}
+
 func TestHandlerStartsPeriodicWindowOnlyAtFirstGatewayExecutionAttempt(t *testing.T) {
 	runtime := accessquota.NewRuntime()
 	if err := runtime.Reconcile(map[uint][]accessquota.Rule{1: {

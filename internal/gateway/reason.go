@@ -137,7 +137,7 @@ func accessKeyCostLimitResponse(decision accessquota.Decision) accessKeyCostLimi
 	for _, rule := range decision.BlockingRules {
 		blocking = append(blocking, accessKeyCostLimitRuleError{
 			ID: rule.ID, Kind: rule.Kind,
-			LimitUSD:       pricing.FormatUSD(pricing.NanoUSD(rule.LimitNanoUSD)),
+			LimitUSD:       pricing.FormatUSD(pricing.NanoUSD(rule.EffectiveLimitNanoUSD)),
 			UsedUSD:        pricing.FormatUSD(pricing.NanoUSD(rule.UsedNanoUSD)),
 			PeriodSeconds:  rule.PeriodSeconds,
 			WindowEndsAtMS: cloneReasonInt64(rule.WindowEndsAtMS),
@@ -186,7 +186,9 @@ func accessKeyCostLimitMessage(decision accessquota.Decision) string {
 			continue
 		}
 		label := accessKeyCostLimitPeriodLabel(rule.PeriodSeconds) + " limit"
-		if rule.WindowEndsAtMS != nil {
+		if rule.UpstreamView != nil {
+			label += " (subject to the next verified upstream budget)"
+		} else if rule.WindowEndsAtMS != nil {
 			label += " (available again at " +
 				time.UnixMilli(*rule.WindowEndsAtMS).UTC().Format(time.RFC3339) + ")"
 		}

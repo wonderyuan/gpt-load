@@ -72,6 +72,7 @@ type Runtime struct {
 	stageCleaner       credentialStageCleaner
 	operationRecovery  operationRecoveryRuntime
 	quotaReset         quotaResetMonitorRuntime
+	upstreamQuota      *Service
 	catalogSync        catalogSyncRuntime
 	cpaModelCatalog    catalogSyncRuntime
 	oauthCallback      *OAuthCallbackManager
@@ -115,6 +116,7 @@ func NewRuntime(
 	if operationRecovery != nil {
 		runtime.oauthCallback = operationRecovery.oauthCallback
 		runtime.quotaReset = operationRecovery
+		runtime.upstreamQuota = operationRecovery
 	}
 	runtime.validator = newValidationWorker(
 		manager,
@@ -161,6 +163,13 @@ func (runtime *Runtime) Run(ctx context.Context) {
 		go func() {
 			defer wait.Done()
 			runtime.quotaReset.RunQuotaResetMonitor(ctx)
+		}()
+	}
+	if runtime.upstreamQuota != nil {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			runtime.upstreamQuota.RunUpstreamQuotaRefresh(ctx)
 		}()
 	}
 	if runtime.catalogSync != nil {

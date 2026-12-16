@@ -11,6 +11,10 @@ func (iterator *Iterator) ChargeReplay(selection Selection, ref state.Credential
 	if ref.ID != selection.CredentialID || ref.GroupID != selection.GroupID {
 		return false
 	}
+	bound := iterator.query.AccessKey.UpstreamQuotaSource()
+	if !bound.Allows(ref.GroupID, ref.ID, ref.IdentityGeneration) {
+		return false
+	}
 	var charged bool
 	consume := func(metas []state.CredentialMeta) {
 		for _, meta := range metas {

@@ -29,6 +29,7 @@ type Rule struct {
 	Kind          Kind
 	LimitNanoUSD  int64
 	PeriodSeconds int64
+	Upstream      UpstreamAllocation
 }
 
 type RestoredState struct {
@@ -63,12 +64,14 @@ const (
 
 type RuleView struct {
 	Rule
-	UsedNanoUSD       int64
-	RemainingNanoUSD  int64
-	Status            RuleStatus
-	WindowStartedAtMS *int64
-	WindowEndsAtMS    *int64
-	WindowGeneration  uint64
+	EffectiveLimitNanoUSD int64
+	UpstreamView          *UpstreamView
+	UsedNanoUSD           int64
+	RemainingNanoUSD      int64
+	Status                RuleStatus
+	WindowStartedAtMS     *int64
+	WindowEndsAtMS        *int64
+	WindowGeneration      uint64
 }
 
 type Decision struct {
@@ -108,6 +111,7 @@ type Runtime struct {
 	restorePending  bool
 	dirtyNotifier   func()
 	periodicRebases map[periodicRebaseKey]periodicRebaseSeed
+	upstreamBudgets atomic.Pointer[map[UpstreamSource]UpstreamBudget]
 
 	overflowFaultTotal atomic.Uint64
 }
@@ -126,6 +130,8 @@ type runtimeRule struct {
 	windowGeneration  uint64
 	snapshotVersion   uint64
 	dirty             bool
+	inFlight          uint64
+	settlingDynamic   bool
 }
 
 func NewRuntime() *Runtime {
@@ -232,6 +238,8 @@ func (runtime *Runtime) Reconcile(definitions map[uint][]Rule) error {
 					)
 				}
 				cloneRuntimeState(rule, previous)
+				rule.settlingDynamic = rule.inFlight > 0 && !rule.definition.Upstream.Enabled() &&
+					(previous.settlingDynamic || previous.definition.Upstream.Enabled())
 			}
 			current.mu.Unlock()
 		}
@@ -250,7 +258,7 @@ func (runtime *Runtime) Check(accessKeyID uint, now time.Time) Decision {
 		return allowedDecision()
 	}
 	defer entry.mu.Unlock()
-	return decisionLocked(entry, now.UnixMilli())
+	return decisionLocked(entry, now.UnixMilli(), runtime.upstreamSnapshot())
 }
 
 func (runtime *Runtime) Admit(accessKeyID uint, now time.Time) (Ticket, Decision) {
@@ -259,7 +267,8 @@ func (runtime *Runtime) Admit(accessKeyID uint, now time.Time) (Ticket, Decision
 		return Ticket{AccessKeyID: accessKeyID}, allowedDecision()
 	}
 	nowMS := now.UnixMilli()
-	decision := decisionLocked(entry, nowMS)
+	budgets := runtime.upstreamSnapshot()
+	decision := decisionLocked(entry, nowMS, budgets)
 	if !decision.Allowed {
 		entry.mu.Unlock()
 		return Ticket{AccessKeyID: accessKeyID}, decision
@@ -267,6 +276,21 @@ func (runtime *Runtime) Admit(accessKeyID uint, now time.Time) (Ticket, Decision
 
 	dirty := false
 	for _, rule := range entry.rules {
+		if rule.definition.Upstream.Enabled() {
+			budget := budgets[rule.definition.Upstream.Source]
+			if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS != budget.EndsAtMS {
+				if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS <= budget.StartedAtMS {
+					rule.usedNanoUSD = 0
+					if rule.windowGeneration < math.MaxUint64 {
+						rule.windowGeneration++
+					}
+				}
+				rule.windowStartedAtMS, rule.windowEndsAtMS = &budget.StartedAtMS, &budget.EndsAtMS
+				advanceVersion(rule)
+				dirty = true
+			}
+			continue
+		}
 		if rule.definition.Kind != KindPeriodic || !periodicInactive(rule, nowMS) {
 			continue
 		}
@@ -275,6 +299,7 @@ func (runtime *Runtime) Admit(accessKeyID uint, now time.Time) (Ticket, Decision
 		rule.windowStartedAtMS = &startedAt
 		rule.windowEndsAtMS = &endsAt
 		rule.usedNanoUSD = 0
+		rule.inFlight = 0
 		if rule.windowGeneration < math.MaxUint64 {
 			rule.windowGeneration++
 		}
@@ -284,6 +309,9 @@ func (runtime *Runtime) Admit(accessKeyID uint, now time.Time) (Ticket, Decision
 
 	ticket := Ticket{AccessKeyID: accessKeyID, Rules: make([]TicketRule, 0, len(entry.rules))}
 	for _, rule := range entry.rules {
+		if rule.definition.Kind == KindPeriodic {
+			rule.inFlight++
+		}
 		ticket.Rules = append(ticket.Rules, TicketRule{
 			RuleID: rule.definition.ID, RuleRevision: rule.definition.Revision,
 			WindowGeneration: rule.windowGeneration,
@@ -314,6 +342,9 @@ func (runtime *Runtime) Complete(ticket Ticket, costNanoUSD int64) CompletionRes
 		}
 		if rule.definition.Kind == KindPeriodic && rule.windowGeneration != ticketRule.WindowGeneration {
 			continue
+		}
+		if rule.definition.Kind == KindPeriodic && rule.inFlight > 0 {
+			rule.inFlight--
 		}
 		used := rule.usedNanoUSD
 		switch {
@@ -355,10 +386,11 @@ func (runtime *Runtime) Snapshot(accessKeyID uint, now time.Time) View {
 	}
 	defer entry.mu.Unlock()
 	view.Rules = make([]RuleView, 0, len(entry.rules))
+	budgets := runtime.upstreamSnapshot()
 	for _, rule := range entry.rules {
-		view.Rules = append(view.Rules, ruleViewLocked(rule, view.ObservedAtMS))
+		view.Rules = append(view.Rules, ruleViewLocked(rule, view.ObservedAtMS, budgets))
 	}
-	decision := decisionLocked(entry, view.ObservedAtMS)
+	decision := decisionLocked(entry, view.ObservedAtMS, budgets)
 	view.Allowed = decision.Allowed
 	view.Recoverable = decision.Recoverable
 	view.NextAvailableAtMS = cloneInt64(decision.NextAvailableAtMS)
@@ -460,13 +492,14 @@ func normalizeDefinitions(definitions map[uint][]Rule) (map[uint][]Rule, error) 
 		sortRules(rules)
 		normalized[accessKeyID] = rules
 	}
-	return normalized, nil
+	return normalized, ValidateUpstreamShares(normalized)
 }
 
 func validateRules(accessKeyID uint, rules []Rule, globalRuleIDs map[uint]uint) error {
 	totalCount := 0
 	periodicCount := 0
 	periods := make(map[int64]struct{})
+	upstreamCount := 0
 	for _, rule := range rules {
 		if rule.ID == 0 || rule.Revision == 0 || rule.LimitNanoUSD <= 0 {
 			return fmt.Errorf("reconcile access quota rule for key %d: invalid identity, revision, or limit", accessKeyID)
@@ -475,6 +508,12 @@ func validateRules(accessKeyID uint, rules []Rule, globalRuleIDs map[uint]uint) 
 			return fmt.Errorf("reconcile access quota rule %d: duplicate across keys %d and %d", rule.ID, owner, accessKeyID)
 		}
 		globalRuleIDs[rule.ID] = accessKeyID
+		if rule.Upstream != (UpstreamAllocation{}) {
+			upstreamCount++
+			if upstreamCount > 1 || !validUpstreamAllocation(rule) {
+				return fmt.Errorf("access quota key %d has an invalid upstream allocation", accessKeyID)
+			}
+		}
 		switch rule.Kind {
 		case KindTotal:
 			totalCount++
@@ -608,13 +647,14 @@ func cloneRuntimeState(target, source *runtimeRule) {
 	target.windowGeneration = source.windowGeneration
 	target.snapshotVersion = source.snapshotVersion
 	target.dirty = source.dirty
+	target.inFlight = source.inFlight
 }
 
-func decisionLocked(entry *accessKeyEntry, nowMS int64) Decision {
+func decisionLocked(entry *accessKeyEntry, nowMS int64, budgets map[UpstreamSource]UpstreamBudget) Decision {
 	decision := allowedDecision()
 	var next int64
 	for _, rule := range entry.rules {
-		view := ruleViewLocked(rule, nowMS)
+		view := ruleViewLocked(rule, nowMS, budgets)
 		if view.Status != RuleStatusExhausted {
 			continue
 		}
@@ -639,12 +679,24 @@ func allowedDecision() Decision {
 	return Decision{Allowed: true, Recoverable: true, BlockingRules: []RuleView{}}
 }
 
-func ruleViewLocked(rule *runtimeRule, nowMS int64) RuleView {
+func ruleViewLocked(rule *runtimeRule, nowMS int64, budgets map[UpstreamSource]UpstreamBudget) RuleView {
+	if rule.definition.Upstream.Enabled() {
+		return upstreamRuleView(rule, nowMS, budgets)
+	}
 	view := RuleView{
 		Rule: rule.definition, RemainingNanoUSD: rule.definition.LimitNanoUSD,
-		Status: RuleStatusAvailable, WindowGeneration: rule.windowGeneration,
+		EffectiveLimitNanoUSD: rule.definition.LimitNanoUSD,
+		Status:                RuleStatusAvailable, WindowGeneration: rule.windowGeneration,
 	}
 	if rule.definition.Kind == KindPeriodic && periodicInactive(rule, nowMS) {
+		if rule.settlingDynamic && rule.inFlight != 0 {
+			view.Status = RuleStatusExhausted
+			view.UsedNanoUSD = rule.usedNanoUSD
+			view.RemainingNanoUSD = 0
+			view.WindowStartedAtMS = cloneInt64(rule.windowStartedAtMS)
+			view.WindowEndsAtMS = cloneInt64(rule.windowEndsAtMS)
+			return view
+		}
 		view.Status = RuleStatusInactive
 		return view
 	}

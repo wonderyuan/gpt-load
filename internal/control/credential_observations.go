@@ -437,6 +437,9 @@ func (s *Service) refreshCredentialObservationOnce(
 				snapshot.QuotaWindows,
 				observation.ObservedQuotaScopes,
 			)
+			if preservedPrevious || len(snapshot.QuotaWindowObservedAtMS) != 0 {
+				snapshot.QuotaWindowObservedAtMS = scopedObservationQuotaTimes(snapshot.QuotaWindows, len(freshWindows), quotaObservedMS, previousSnapshot)
+			}
 			switch {
 			case preservedPrevious:
 			case !observation.Partial || currentQuotaData:
@@ -445,6 +448,7 @@ func (s *Service) refreshCredentialObservationOnce(
 			}
 		case observation.Partial && !observation.QuotaObserved && previousQuotaFresh:
 			snapshot.QuotaWindows = previousSnapshot.QuotaWindows
+			snapshot.QuotaWindowObservedAtMS = previousSnapshot.QuotaWindowObservedAtMS
 			snapshot.Credits = previousSnapshot.Credits
 			snapshot.ResetCreditsAvailable = previousSnapshot.ResetCreditsAvailable
 			snapshot.ResetCredits = previousSnapshot.ResetCredits
@@ -642,6 +646,23 @@ func mergeObservationQuotaWindows(
 		merged[primary].IsPrimary = true
 	}
 	return merged, preservedPrevious
+}
+
+func scopedObservationQuotaTimes(windows []ObservationQuotaWindow, fresh int, observedMS int64, previous credentialObservationSnapshotRecord) []providerobservation.QuotaWindowObservationTimes {
+	times := make([]providerobservation.QuotaWindowObservationTimes, len(windows))
+	previousWindows := providerQuotaWindows(previous.QuotaWindows)
+	currentWindows := providerQuotaWindows(windows)
+	for index, window := range currentWindows {
+		if index < fresh {
+			times[index] = providerobservation.QuotaWindowObservationTimes{Usage: observedMS, State: observedMS, Reset: observedMS}
+			continue
+		}
+		prior := providerobservation.MatchQuotaWindow(previousWindows, window)
+		if prior >= 0 && prior < len(previous.QuotaWindowObservedAtMS) {
+			times[index] = previous.QuotaWindowObservedAtMS[prior]
+		}
+	}
+	return times
 }
 
 func subscriptionUpstreamHTTPStatus(err error) int {

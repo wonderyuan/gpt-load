@@ -7,6 +7,8 @@ export interface RuleDraft extends CostRule {
   clientKey: string
   period: string
   unit: string
+  quotaMode: 'fixed' | 'upstream'
+  share: string
 }
 export interface AccessDraft {
   name: string
@@ -36,6 +38,9 @@ export function ruleDraft(rule: CostRule): RuleDraft {
     clientKey: rule.id === undefined ? createOperationKey() : 'rule-' + rule.id,
     period: String(seconds / periodUnits[unit]),
     unit,
+    ...(rule.upstream ? { upstream: { ...rule.upstream } } : {}),
+    quotaMode: rule.upstream ? 'upstream' : 'fixed',
+    share: rule.upstream ? String(rule.upstream.share_ppm / 10_000) : '',
   }
 }
 export function draftFor(row?: AccessKey, duplicate = false): AccessDraft {
@@ -67,7 +72,7 @@ export function draftFor(row?: AccessKey, duplicate = false): AccessDraft {
     source: scope.allowed_cidrs.length ? 'specified' : 'all',
     cidrs: scope.allowed_cidrs.join('\n'),
     rules: (row?.cost_limit_rules ?? []).map((rule) =>
-      ruleDraft({ ...rule, ...(duplicate ? { id: undefined } : {}) }),
+      ruleDraft({ ...rule, ...(duplicate ? { id: undefined, upstream: undefined } : {}) }),
     ),
   }
 }
@@ -85,6 +90,11 @@ function periodSeconds(rule: RuleDraft): number {
   // 小时小数换算可能产生浮点尾差，不改变已有规则的整秒时长。
   const rounded = Math.round(seconds)
   return Math.abs(seconds - rounded) < 0.0000001 ? rounded : seconds
+}
+export function sharePPM(raw: string): number {
+  if (!/^\d{1,3}(?:\.\d{1,4})?$/.test(raw.trim())) return -1
+  const [whole, fraction = ''] = raw.trim().split('.')
+  return Number(whole) * 10_000 + Number(fraction.padEnd(4, '0'))
 }
 export function inputFor(draft: AccessDraft): AccessInput {
   return {
@@ -107,6 +117,9 @@ export function inputFor(draft: AccessDraft): AccessInput {
       kind: rule.kind,
       limit_usd: normalizeDecimal(rule.limit_usd),
       ...(rule.kind === 'periodic' ? { period_seconds: periodSeconds(rule) } : {}),
+      ...(rule.quotaMode === 'upstream' && rule.upstream
+        ? { upstream: { ...rule.upstream, share_ppm: sharePPM(rule.share) } }
+        : {}),
     })),
   }
 }
@@ -123,6 +136,7 @@ const ruleJSON = (rules: CostRule[]) =>
         kind: rule.kind,
         limit_usd: normalizeDecimal(rule.limit_usd),
         period_seconds: rule.kind === 'periodic' ? rule.period_seconds : 0,
+        upstream: rule.upstream,
       }))
       .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
   )
@@ -183,6 +197,14 @@ export function draftErrors(draft: AccessDraft, base?: AccessKey): Record<string
   const periods = new Set<number>()
   let totals = 0
   let periodic = 0
+  const dynamic = draft.rules.filter((rule) => rule.quotaMode === 'upstream')
+  if (
+    dynamic.length > 1 ||
+    dynamic.some(
+      (rule) => !rule.upstream || sharePPM(rule.share) < 0 || sharePPM(rule.share) > 1_000_000,
+    )
+  )
+    errors.rules = 'upstreamInvalid'
   for (const rule of input.cost_limit_rules) {
     if (!/^(0|[1-9]\d*)(\.\d{1,9})?$/.test(rule.limit_usd) || /^0(?:\.0+)?$/.test(rule.limit_usd))
       errors.rules = 'invalidQuota'

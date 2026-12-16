@@ -218,7 +218,9 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		}
 		_, groupAllowed := key.Filters.Groups[binding.ref.GroupID]
 		_, protocolAllowed := key.Filters.Protocols[protocol.OpenAIResponses]
+		boundQuota := key.UpstreamQuotaSource()
 		if !exists || !ready || !sameWebsocketIdentity(binding.ref, currentRef) || !groupExists ||
+			!boundQuota.Allows(currentRef.GroupID, currentRef.ID, currentRef.IdentityGeneration) ||
 			string(group.ChannelID) != binding.channel ||
 			string(group.ResolvedTarget.TargetConfig) != binding.target ||
 			(len(key.Filters.Groups) > 0 && !groupAllowed) || (len(key.Filters.Protocols) > 0 && !protocolAllowed) {

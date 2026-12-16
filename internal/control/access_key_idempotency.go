@@ -124,6 +124,9 @@ func (s *Service) CreateAccessKeyIdempotent(
 			operationStartedAt = s.now()
 		},
 		Mutate: func(tx *gorm.DB) (idempotentMutationResult, error) {
+			if err := lockUpstreamQuotaConfig(tx, costLimitRules); err != nil {
+				return idempotentMutationResult{}, err
+			}
 			if err := validateFutureExpiresAtMS(request.ExpiresAtMS, operationStartedAt); err != nil {
 				return idempotentMutationResult{}, err
 			}
@@ -141,6 +144,9 @@ func (s *Service) CreateAccessKeyIdempotent(
 			row.RecordRequestBody = request.RecordRequestBody
 			if err := tx.Create(&row).Error; err != nil {
 				return idempotentMutationResult{}, app_errors.ParseDBError(err)
+			}
+			if err := s.prepareUpstreamQuotaRules(tx, row.ID, costLimitRules); err != nil {
+				return idempotentMutationResult{}, err
 			}
 			persistedCostLimitRules, err := createAccessKeyCostLimitRules(tx, row.ID, costLimitRules)
 			if err != nil {
@@ -165,7 +171,7 @@ func (s *Service) CreateAccessKeyIdempotent(
 				return idempotentMutationResult{}, err
 			}
 			if _, err := state.Compile(input); err != nil {
-				return idempotentMutationResult{}, err
+				return idempotentMutationResult{}, mapUpstreamQuotaConfigError(err)
 			}
 			canonicalResult, err := canonicaljson.Marshal(metadata)
 			if err != nil {

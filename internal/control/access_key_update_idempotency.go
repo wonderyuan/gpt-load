@@ -90,7 +90,7 @@ func (s *Service) UpdateAccessKeyIdempotent(ctx context.Context, idempotencyKey 
 				return idempotentMutationResult{}, err
 			}
 			if _, err := state.Compile(input); err != nil {
-				return idempotentMutationResult{}, err
+				return idempotentMutationResult{}, mapUpstreamQuotaConfigError(err)
 			}
 			result, err := canonicaljson.Marshal(metadata)
 			if err != nil {

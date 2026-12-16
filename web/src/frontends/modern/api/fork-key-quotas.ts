@@ -1,6 +1,7 @@
 import type { ApiClient } from '@shared/http/client'
 import { InvalidResponseError } from '@shared/http/errors'
 import { boolean, integer, list, oneOf, record, text } from './response'
+import { readUpstreamStatus, type UpstreamStatus } from './access-keys'
 
 export const keyQuotasKey = ['modern', 'fork-key-quotas'] as const
 export const keyQuotasPageSize = 100
@@ -21,8 +22,10 @@ export interface KeyQuotaRule {
   kind: 'total' | 'periodic'
   limitUSD: string
   periodSeconds?: number
+  percentage?: boolean
 }
 export interface KeyQuotaWindow extends KeyQuotaRule {
+  upstream?: UpstreamStatus
   usedUSD: string
   remainingUSD: string
   status: 'available' | 'inactive' | 'exhausted'
@@ -70,6 +73,7 @@ function readRule(value: unknown): KeyQuotaRule {
     id: integer(row.id, 1),
     kind,
     limitUSD: decimal(row.limit_usd),
+    ...(row.upstream === undefined ? {} : { percentage: true }),
     ...(kind === 'periodic' ? { periodSeconds: integer(row.period_seconds, 60) } : {}),
   }
 }
@@ -77,6 +81,7 @@ function readWindow(value: unknown): KeyQuotaWindow {
   const row = record(value)
   return {
     ...readRule(row),
+    ...(row.upstream === undefined ? {} : { upstream: readUpstreamStatus(row.upstream) }),
     usedUSD: decimal(row.used_usd),
     remainingUSD: decimal(row.remaining_usd),
     status: oneOf(row.status, ['available', 'inactive', 'exhausted']),
@@ -112,7 +117,9 @@ function readItem(value: unknown): KeyQuotaItem {
     accounting: {
       unit,
       ...(unit === 'glm_coding_credits' ? { internalUnitsPerCredit: '0.01' } : {}),
-      ...(accounting.basis == null ? {} : { basis: oneOf(accounting.basis, ['current_config'] as const) }),
+      ...(accounting.basis == null
+        ? {}
+        : { basis: oneOf(accounting.basis, ['current_config'] as const) }),
     },
     rules: unique(list(row.cost_limit_rules).map(readRule), (rule) => rule.id),
     quota: quota

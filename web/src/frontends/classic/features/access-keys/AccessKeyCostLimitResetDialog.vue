@@ -21,6 +21,9 @@ const selectedRuleIDs = ref(new Set<number>())
 const ruleList = ref<HTMLElement>()
 let controller: AbortController | undefined
 
+const resettableRules = computed(() =>
+  props.accessKey.cost_limit_rules.filter((rule) => !rule.upstream),
+)
 const selectedCount = computed(() => selectedRuleIDs.value.size)
 
 function periodLabel(seconds: number): string {
@@ -58,7 +61,8 @@ async function focusFirstRule(): Promise<void> {
 function setOpen(value: boolean): void {
   if (!value && pending.value) return
   if (value) {
-    selectedRuleIDs.value = new Set(props.accessKey.cost_limit_rules.map(({ id }) => id))
+    if (resettableRules.value.length === 0) return
+    selectedRuleIDs.value = new Set(resettableRules.value.map(({ id }) => id))
     failed.value = false
     open.value = true
     void focusFirstRule()
@@ -118,7 +122,7 @@ defineExpose({ open: () => setOpen(true) })
 
     <div class="access-key-reset__body">
       <div ref="ruleList" class="access-key-reset__rules">
-        <label v-for="rule in accessKey.cost_limit_rules" :key="rule.id">
+        <label v-for="rule in resettableRules" :key="rule.id">
           <input
             type="checkbox"
             :checked="selectedRuleIDs.has(rule.id)"

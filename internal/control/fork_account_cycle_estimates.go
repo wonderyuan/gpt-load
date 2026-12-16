@@ -16,8 +16,7 @@ import (
 	"gpt-load/internal/storage/models"
 )
 
-// ForkAccountCycleEstimate is a read-only account-card projection, never a
-// pricing/quota input. Amounts are decimal strings in Unit, not Key budgets.
+// ForkAccountCycleEstimate describes upstream amounts in Unit, not Key budgets.
 type ForkAccountCycleEstimate struct {
 	WindowID      string `json:"window_id"`
 	SourceID      string `json:"source_id,omitempty"`
@@ -30,6 +29,7 @@ type ForkAccountCycleEstimate struct {
 	Method        string `json:"method"`
 	Estimated     bool   `json:"estimated"`
 	Complete      bool   `json:"complete"`
+	sampleCount   int64
 }
 
 func (s *Service) forkAccountCycleEstimates(
@@ -38,6 +38,12 @@ func (s *Service) forkAccountCycleEstimates(
 	credentialID uint,
 	observation *CredentialObservationResponse,
 	nowMS int64,
+) []ForkAccountCycleEstimate {
+	return s.forkAccountCycleEstimatesWithLedger(ctx, group, credentialID, observation, nowMS, false)
+}
+
+func (s *Service) forkAccountCycleEstimatesWithLedger(ctx context.Context, group models.Group, credentialID uint,
+	observation *CredentialObservationResponse, nowMS int64, requireUnadjustedUSD bool,
 ) []ForkAccountCycleEstimate {
 	result := []ForkAccountCycleEstimate{}
 	if s == nil || credentialID == 0 || observation == nil || observation.Snapshot == nil ||
@@ -104,7 +110,7 @@ func (s *Service) forkAccountCycleEstimates(
 		}
 		query := requestlog.CredentialWindowUsageQuery{
 			CredentialID: credentialID, FromMS: fromMS, ToMS: toMS,
-			Source: requestlog.CredentialWindowUsageSourceHourlyStats,
+			Source: requestlog.CredentialWindowUsageSourceHourlyStats, RequireUnadjustedUSD: requireUnadjustedUSD,
 		}
 		cached, exists := queries[query]
 		if !exists {
@@ -125,6 +131,7 @@ func (s *Service) forkAccountCycleEstimates(
 		// Partial observed costs remain explicitly approximate, never official totals.
 		estimate.Complete = usage.UsageMissingCount == 0 && usage.PartialCount == 0 &&
 			usage.UnpricedRequestCount == 0 && usage.PricingPartialCount == 0
+		estimate.sampleCount = usage.RequestCount
 		estimate.Total, estimate.Used, estimate.Remaining = pricing.FormatUSD(total), pricing.FormatUSD(used), pricing.FormatUSD(total-used)
 		result = append(result, estimate)
 	}

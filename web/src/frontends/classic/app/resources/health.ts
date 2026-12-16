@@ -282,7 +282,8 @@ function projectBlockedAccessKey(value: unknown): HealthAccessKeyCostLimitDto {
     blockingRules.length === 0 ||
     blockingRules.some((rule) => rule.status !== 'exhausted') ||
     (recoverable &&
-      (nextAvailable === null || blockingRules.some((rule) => rule.kind !== 'periodic'))) ||
+      ((nextAvailable === null && !blockingRules.some((rule) => rule.upstream)) ||
+        blockingRules.some((rule) => rule.kind !== 'periodic'))) ||
     (!recoverable &&
       (nextAvailable !== null || !blockingRules.some((rule) => rule.kind === 'total')))
   ) {

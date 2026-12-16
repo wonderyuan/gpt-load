@@ -1214,6 +1214,10 @@ func serviceErrorMessageID(
 	apiErr *app_errors.APIError,
 ) string {
 	switch apiErr.Code {
+	case errUpstreamQuotaBinding.Code:
+		return "upstream_quota.binding"
+	case errUpstreamQuotaShare.Code:
+		return "upstream_quota.share"
 	case app_errors.ErrIdempotencyKeyRequired.Code:
 		return "idempotency.required"
 	case app_errors.ErrInvalidIdempotencyKey.Code:

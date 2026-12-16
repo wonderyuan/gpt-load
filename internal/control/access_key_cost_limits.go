@@ -10,14 +10,17 @@ import (
 	"gpt-load/internal/accessquota"
 	app_errors "gpt-load/internal/platform/errors"
 	"gpt-load/internal/pricing"
+	stateloader "gpt-load/internal/state/loader"
 	"gpt-load/internal/storage/models"
 )
 
 type normalizedAccessKeyCostLimitRule struct {
-	ID            uint
-	Kind          accessquota.Kind
-	LimitNanoUSD  int64
-	PeriodSeconds int64
+	Upstream       *UpstreamQuotaAllocation
+	StoredUpstream *string
+	ID             uint
+	Kind           accessquota.Kind
+	LimitNanoUSD   int64
+	PeriodSeconds  int64
 }
 
 type accessKeyCostLimitPeriodMove struct {
@@ -34,6 +37,7 @@ func normalizeAccessKeyCostLimitRules(
 	}
 	result := make([]normalizedAccessKeyCostLimitRule, 0, len(field.Values))
 	totalCount := 0
+	upstreamCount := 0
 	periods := make(map[int64]struct{})
 	ids := make(map[uint]struct{})
 	for _, input := range field.Values {
@@ -52,7 +56,16 @@ func normalizeAccessKeyCostLimitRules(
 		}
 		rule := normalizedAccessKeyCostLimitRule{
 			ID: input.ID, Kind: input.Kind, LimitNanoUSD: int64(parsed),
-			PeriodSeconds: input.PeriodSeconds,
+			PeriodSeconds: input.PeriodSeconds, Upstream: input.Upstream,
+		}
+		if input.Upstream != nil {
+			upstreamCount++
+			if upstreamCount > 1 || input.Kind != accessquota.KindPeriodic {
+				return nil, errUpstreamQuotaBinding
+			}
+			if err := input.Upstream.validate(); err != nil {
+				return nil, err
+			}
 		}
 		switch rule.Kind {
 		case accessquota.KindTotal:
@@ -107,7 +120,8 @@ func createAccessKeyCostLimitRules(
 		rule := models.AccessKeyCostLimitRule{
 			AccessKeyID: accessKeyID, Kind: models.AccessKeyCostLimitKind(definition.Kind),
 			LimitNanoUSD: definition.LimitNanoUSD, PeriodSeconds: definition.PeriodSeconds,
-			RuleRevision: 1,
+			UpstreamAllocation: definition.StoredUpstream,
+			RuleRevision:       1,
 		}
 		if err := tx.Create(&rule).Error; err != nil {
 			return nil, app_errors.ParseDBError(err)
@@ -151,6 +165,11 @@ func reconcileAccessKeyCostLimitRules(
 		if _, retained := desiredIDs[rule.ID]; retained {
 			continue
 		}
+		for _, definition := range desired {
+			if rule.PeriodSeconds == definition.PeriodSeconds && (rule.UpstreamAllocation != nil || definition.Upstream != nil) {
+				return nil, errUpstreamQuotaBinding
+			}
+		}
 		if err := tx.Delete(&models.AccessKeyCostLimitRule{}, rule.ID).Error; err != nil {
 			return nil, app_errors.ParseDBError(err)
 		}
@@ -187,6 +206,12 @@ func reconcileAccessKeyCostLimitRules(
 		currentRule := currentByID[definition.ID]
 		semanticsChanged := currentRule.PeriodSeconds != definition.PeriodSeconds
 		updates := map[string]any{"limit_nano_usd": definition.LimitNanoUSD}
+		if currentRule.UpstreamAllocation != nil || definition.StoredUpstream != nil {
+			if semanticsChanged {
+				return nil, errUpstreamQuotaBinding
+			}
+			updates["upstream_allocation"] = definition.StoredUpstream
+		}
 		if semanticsChanged {
 			if currentRule.RuleRevision == ^uint64(0) {
 				return nil, fmt.Errorf("advance access key cost limit rule %d revision: %w", definition.ID, app_errors.ErrInternalServer)
@@ -247,6 +272,9 @@ func (s *Service) ResetAccessKeyCostLimitRules(
 			return app_errors.ErrValidation
 		}
 		for _, rule := range rules {
+			if rule.UpstreamAllocation != nil {
+				return errUpstreamQuotaBinding
+			}
 			if rule.RuleRevision == ^uint64(0) {
 				return fmt.Errorf(
 					"advance access key cost limit rule %d revision: %w",
@@ -377,10 +405,12 @@ func loadAccessKeyCostLimitRuleRows(
 func mapAccessKeyCostLimitRules(rows []models.AccessKeyCostLimitRule) []AccessKeyCostLimitRule {
 	result := make([]AccessKeyCostLimitRule, 0, len(rows))
 	for _, row := range rows {
+		rule, _ := stateloader.AccessQuotaRule(row)
 		result = append(result, AccessKeyCostLimitRule{
 			ID: row.ID, Kind: accessquota.Kind(row.Kind),
 			LimitUSD:      pricing.FormatUSD(pricing.NanoUSD(row.LimitNanoUSD)),
 			PeriodSeconds: row.PeriodSeconds,
+			Upstream:      upstreamAllocationWire(rule.Upstream),
 		})
 	}
 	return result
@@ -394,6 +424,7 @@ func costLimitRuleRequestsForDigest(
 		result = append(result, AccessKeyCostLimitRuleRequest{
 			Kind: rule.Kind, LimitUSD: pricing.FormatUSD(pricing.NanoUSD(rule.LimitNanoUSD)),
 			PeriodSeconds: rule.PeriodSeconds,
+			Upstream:      rule.Upstream,
 		})
 	}
 	return result
@@ -410,12 +441,13 @@ func mapAccessKeyCostLimitStatus(view accessquota.View) AccessKeyCostLimitStatus
 	for _, rule := range view.Rules {
 		result.Rules = append(result.Rules, AccessKeyCostLimitRuleStatus{
 			ID: rule.ID, Kind: rule.Kind,
-			LimitUSD:     pricing.FormatUSD(pricing.NanoUSD(rule.LimitNanoUSD)),
+			LimitUSD:     pricing.FormatUSD(pricing.NanoUSD(rule.EffectiveLimitNanoUSD)),
 			UsedUSD:      pricing.FormatUSD(pricing.NanoUSD(rule.UsedNanoUSD)),
 			RemainingUSD: pricing.FormatUSD(pricing.NanoUSD(rule.RemainingNanoUSD)),
 			Status:       rule.Status, PeriodSeconds: rule.PeriodSeconds,
 			WindowStartedAtMS: cloneCostLimitMilliseconds(rule.WindowStartedAtMS),
 			WindowEndsAtMS:    cloneCostLimitMilliseconds(rule.WindowEndsAtMS),
+			Upstream:          upstreamQuotaStatus(rule.UpstreamView),
 		})
 	}
 	return result

@@ -434,9 +434,13 @@ func Compile(input CompileInput) (*ConfigSnapshot, error) {
 				}
 			}
 		}
-		snapshot.AccessKeysByID[accessKey.ID] = newAccessKeyView(accessKey)
+		key := newAccessKeyView(accessKey)
+		if err := validateUpstreamQuotaRoute(snapshot, key); err != nil {
+			return nil, err
+		}
+		snapshot.AccessKeysByID[accessKey.ID] = key
 		if accessKey.Status == AccessKeyStatusActive {
-			snapshot.AccessKeysByHash[accessKey.KeyHash] = newAccessKeyView(accessKey)
+			snapshot.AccessKeysByHash[accessKey.KeyHash] = key
 		}
 	}
 

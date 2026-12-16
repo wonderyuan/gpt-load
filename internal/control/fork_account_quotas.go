@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"gpt-load/internal/accessquota"
 	"gpt-load/internal/channel"
 	app_errors "gpt-load/internal/platform/errors"
 	"gpt-load/internal/platform/response"
@@ -22,16 +23,26 @@ type forkAccountQuotaQuery struct {
 }
 
 type ForkAccountQuotaItem struct {
-	GroupID         uint                       `json:"group_id"`
-	GroupName       string                     `json:"group_name"`
-	ChannelID       string                     `json:"channel_id"`
-	ChannelName     string                     `json:"channel_name"`
-	QuotaSupported  bool                       `json:"quota_supported"`
-	ResetSupported  bool                       `json:"reset_supported"`
-	ResetTypes      []string                   `json:"reset_types"`
-	Credential      CredentialItemResponse     `json:"credential"`
-	CycleEstimates  []ForkAccountCycleEstimate `json:"cycle_estimates"`
-	AutoResetCredit *AutoResetCreditStatus     `json:"auto_reset_credit,omitempty"`
+	GroupID            uint                       `json:"group_id"`
+	GroupName          string                     `json:"group_name"`
+	ChannelID          string                     `json:"channel_id"`
+	ChannelName        string                     `json:"channel_name"`
+	QuotaSupported     bool                       `json:"quota_supported"`
+	ResetSupported     bool                       `json:"reset_supported"`
+	ResetTypes         []string                   `json:"reset_types"`
+	Credential         CredentialItemResponse     `json:"credential"`
+	CycleEstimates     []ForkAccountCycleEstimate `json:"cycle_estimates"`
+	AutoResetCredit    *AutoResetCreditStatus     `json:"auto_reset_credit,omitempty"`
+	UpstreamQuotaPools []UpstreamQuotaPool        `json:"upstream_quota_pools,omitempty"`
+}
+
+type UpstreamQuotaPool struct {
+	WindowID      string `json:"window_id"`
+	SourceID      string `json:"source_id,omitempty"`
+	Unit          string `json:"unit"`
+	WindowSeconds int64  `json:"window_seconds"`
+	AssignedPPM   int64  `json:"assigned_ppm"`
+	BufferPPM     int64  `json:"buffer_ppm"`
 }
 
 type ForkAccountQuotasResponse struct {
@@ -100,6 +111,7 @@ func maskSharedForkAccountQuotas(current ForkAccountQuotasResponse) ForkAccountQ
 	result := current
 	result.Items = append([]ForkAccountQuotaItem{}, current.Items...)
 	for index := range result.Items {
+		result.Items[index].UpstreamQuotaPools = nil
 		credential := &result.Items[index].Credential
 		if strings.Contains(credential.Name, "@") {
 			credential.Name = maskEmail(credential.Name)
@@ -160,6 +172,12 @@ func (s *Service) readForkAccountQuotas(ctx context.Context, query forkAccountQu
 		views[view.ID] = view
 	}
 	byCredential := make(map[uint]models.CredentialObservation, len(observations))
+	pools := make(map[uint][]UpstreamQuotaPool)
+	for source, assigned := range upstreamQuotaSources(s.manager.Current()) {
+		pools[source.CredentialID] = append(pools[source.CredentialID], UpstreamQuotaPool{WindowID: source.WindowID,
+			SourceID: source.SourceID, Unit: source.Unit, WindowSeconds: source.PeriodSeconds,
+			AssignedPPM: assigned, BufferPPM: accessquota.FullSharePPM - assigned})
+	}
 	for _, observation := range observations {
 		byCredential[observation.CredentialID] = observation
 	}
@@ -217,6 +235,7 @@ func (s *Service) readForkAccountQuotas(ctx context.Context, query forkAccountQu
 			GroupID: group.ID, GroupName: group.Name, ChannelID: group.ChannelID,
 			ChannelName: descriptor.Name, QuotaSupported: supported, ResetSupported: resetSupported, ResetTypes: resetTypes, Credential: item,
 			CycleEstimates: s.forkAccountCycleEstimates(ctx, group, row.ID, item.Observation, observedAtMS), AutoResetCredit: autoReset,
+			UpstreamQuotaPools: pools[row.ID],
 		})
 	}
 	return result, nil

@@ -336,7 +336,11 @@ async function requestSave(): Promise<void> {
           ? 'accessKeys.adminConflict'
           : code === 'INVALID_CUSTOM_ACCESS_KEY'
             ? 'accessKeys.invalidKey'
-            : 'accessKeys.failed',
+            : code === 'UPSTREAM_QUOTA_SHARE'
+              ? 'accessKeys.upstreamOverallocated'
+              : code === 'UPSTREAM_QUOTA_BINDING'
+                ? 'accessKeys.upstreamBindingError'
+                : 'accessKeys.failed',
     )
   } finally {
     pending.value = false
@@ -730,6 +734,11 @@ onScopeDispose(() => {
             v-model="draft.rules"
             data-mobile-section="quota"
             :runtime="base?.cost_limit_status"
+            :group-id="
+              draft.modes.groups === 'specified' && draft.scope.groups.length === 1
+                ? draft.scope.groups[0]
+                : undefined
+            "
             :disabled="pending"
             :reset-disabled="dirty"
             :error="fieldError('rules')"

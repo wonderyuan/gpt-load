@@ -63,10 +63,11 @@ func (value *OptionalNullableEpochMS) UnmarshalJSON(data []byte) error {
 }
 
 type AccessKeyCostLimitRuleRequest struct {
-	ID            uint             `json:"id,omitempty"`
-	Kind          accessquota.Kind `json:"kind"`
-	LimitUSD      string           `json:"limit_usd"`
-	PeriodSeconds int64            `json:"period_seconds,omitempty"`
+	Upstream      *UpstreamQuotaAllocation `json:"upstream,omitempty"`
+	ID            uint                     `json:"id,omitempty"`
+	Kind          accessquota.Kind         `json:"kind"`
+	LimitUSD      string                   `json:"limit_usd"`
+	PeriodSeconds int64                    `json:"period_seconds,omitempty"`
 }
 
 type OptionalAccessKeyCostLimitRules struct {
@@ -97,13 +98,15 @@ func (value *OptionalAccessKeyCostLimitRules) UnmarshalJSON(data []byte) error {
 }
 
 type AccessKeyCostLimitRule struct {
-	ID            uint             `json:"id"`
-	Kind          accessquota.Kind `json:"kind"`
-	LimitUSD      string           `json:"limit_usd"`
-	PeriodSeconds int64            `json:"period_seconds,omitempty"`
+	Upstream      *UpstreamQuotaAllocation `json:"upstream,omitempty"`
+	ID            uint                     `json:"id"`
+	Kind          accessquota.Kind         `json:"kind"`
+	LimitUSD      string                   `json:"limit_usd"`
+	PeriodSeconds int64                    `json:"period_seconds,omitempty"`
 }
 
 type AccessKeyCostLimitRuleStatus struct {
+	Upstream          *UpstreamQuotaStatus   `json:"upstream,omitempty"`
 	ID                uint                   `json:"id"`
 	Kind              accessquota.Kind       `json:"kind"`
 	LimitUSD          string                 `json:"limit_usd"`
@@ -335,6 +338,9 @@ func (s *Service) CreateAccessKey(
 	}
 	var result AccessKeyCreateResult
 	_, err = s.writeConfig(ctx, func(tx *gorm.DB) error {
+		if err := lockUpstreamQuotaConfig(tx, costLimitRules); err != nil {
+			return err
+		}
 		if err := validateFutureExpiresAtMS(request.ExpiresAtMS, s.now()); err != nil {
 			return err
 		}
@@ -352,6 +358,9 @@ func (s *Service) CreateAccessKey(
 		row.RecordRequestBody = request.RecordRequestBody
 		if err := tx.Create(&row).Error; err != nil {
 			return app_errors.ParseDBError(err)
+		}
+		if err := s.prepareUpstreamQuotaRules(tx, row.ID, costLimitRules); err != nil {
+			return err
 		}
 		persistedCostLimitRules, err := createAccessKeyCostLimitRules(tx, row.ID, costLimitRules)
 		if err != nil {
@@ -472,6 +481,9 @@ func (s *Service) accessKeyUpdateMutation(
 	return func(tx *gorm.DB) (AccessKeyMetadata, error) {
 		var result AccessKeyMetadata
 		var err error
+		if err := lockUpstreamQuotaConfig(tx, desiredCostLimitRules); err != nil {
+			return result, err
+		}
 		if request.ExpiresAtMS.Set {
 			if err := validateFutureExpiresAtMS(request.ExpiresAtMS.Value, s.now()); err != nil {
 				return result, err
@@ -564,6 +576,9 @@ func (s *Service) accessKeyUpdateMutation(
 		}
 		var costLimitRows []models.AccessKeyCostLimitRule
 		if request.CostLimitRules.Set {
+			if err := s.prepareUpstreamQuotaRules(tx, row.ID, desiredCostLimitRules); err != nil {
+				return result, err
+			}
 			costLimitRows, err = reconcileAccessKeyCostLimitRules(tx, row.ID, desiredCostLimitRules)
 		} else {
 			costLimitRows, err = loadAccessKeyCostLimitRuleRows(tx, row.ID)

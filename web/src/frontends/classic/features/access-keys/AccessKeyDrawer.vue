@@ -349,12 +349,14 @@ async function resetForOpen(): Promise<void> {
       // 复制配置不继承请求内容记录，新密钥需要单独确认后才能开启。
       record_request_body: false,
     })
-    draft.value.costLimitRules = props.copyFrom.cost_limit_rules.map((rule) => ({
-      clientKey: createUUID(),
-      kind: rule.kind,
-      limit_usd: rule.limit_usd,
-      period_seconds: rule.period_seconds,
-    }))
+    draft.value.costLimitRules = props.copyFrom.cost_limit_rules
+      .filter((rule) => !rule.upstream)
+      .map((rule) => ({
+        clientKey: createUUID(),
+        kind: rule.kind,
+        limit_usd: rule.limit_usd,
+        period_seconds: rule.period_seconds,
+      }))
   }
   operationID.value = props.accessKey
     ? (carriedEditOperation?.idempotencyKey ?? createUUID())
@@ -877,10 +879,13 @@ onBeforeUnmount(clearLocalState)
       </section>
 
       <section class="drawer-section">
+        <p v-if="base?.cost_limit_rules.some((rule) => rule.upstream)">
+          {{ t('accessKeys.drawer.costLimits.dynamicReadOnly') }}
+        </p>
         <AccessKeyCostLimitEditor
           :model-value="draft.costLimitRules"
           :runtime-status="base?.cost_limit_status ?? null"
-          :disabled="formLocked"
+          :disabled="formLocked || base?.cost_limit_rules.some((rule) => rule.upstream) === true"
           @update:model-value="draft.costLimitRules = $event"
         />
       </section>

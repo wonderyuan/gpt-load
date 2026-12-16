@@ -260,6 +260,7 @@ export default {
       rpmPlaceholder: '留空表示不限制',
       rpmDescription: '请输入非负整数；0 表示不限。',
       costLimits: {
+        dynamicReadOnly: '此密钥包含上游比例额度。请切换到新版界面编辑额度规则。',
         enableTotal: '启用总额度',
         enablePeriodic: '启用周期额度',
         totalDescription:

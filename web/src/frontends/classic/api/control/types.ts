@@ -544,6 +544,7 @@ export type AccessKeyCostLimitKind = 'total' | 'periodic'
 export type AccessKeyCostLimitRuleState = 'available' | 'inactive' | 'exhausted'
 
 export interface AccessKeyCostLimitRuleDto {
+  upstream?: true
   id: number
   kind: AccessKeyCostLimitKind
   limit_usd: string

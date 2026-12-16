@@ -40,6 +40,9 @@ func (s *Service) DrainCommittedOperations(ctx context.Context) error {
 	if _, err := s.recoverPendingOperationsLocked(ctx, 0); err != nil {
 		return err
 	}
+	if err := s.restoreUpstreamQuotas(ctx); err != nil {
+		logrus.WithField("event", "control.upstream_quota_cache_unavailable").Warn("upstream quota keys will wait for refresh")
+	}
 	return s.restoreCredentialQuotaObservations(ctx)
 }
 

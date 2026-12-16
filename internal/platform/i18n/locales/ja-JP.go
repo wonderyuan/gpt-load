@@ -29,6 +29,8 @@ var MessagesJaJP = map[string]string{
 	"model_price.automatic_delete_forbidden":     "自動モデル価格は手動で削除できません",
 	"model_price.reference_cycle":                "自身や循環するモデルは関連付けできません。別のモデルを選択してください",
 	"model_price.source_referenced":              "{{.source}} は削除できません。{{.dependents}} が参照中です。参照先を変更するか手動価格に切り替えてください",
+	"upstream_quota.binding":                     "対応するアカウント期間、専用グループ、同じ単位を指定してください。価格倍率とリクエスト監査は併用できません。",
+	"upstream_quota.share":                       "アカウントと期間ごとに配分元は一つ、合計は100%以下にしてください。",
 	"model_price.source_unavailable":             "参照元の価格は利用できなくなりました。別の参照元を選択してください",
 	"auth.invalid_key":                           "無効な認証キー",
 	"auth.forbidden":                             "現在のキーにはこの機能へのアクセス権がありません",

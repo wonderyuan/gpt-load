@@ -29,6 +29,8 @@ var MessagesEnUS = map[string]string{
 	"model_price.automatic_delete_forbidden":     "Automatic model prices cannot be deleted manually",
 	"model_price.reference_cycle":                "A model cannot follow itself or form a cycle; choose another model",
 	"model_price.source_referenced":              "Cannot remove {{.source}}: {{.dependents}} still follow it. Change their source or switch to manual pricing first",
+	"upstream_quota.binding":                     "Use a supported account window, one dedicated group, matching units, no price multipliers or request audit. A bound window cannot be changed in place.",
+	"upstream_quota.share":                       "Use one source per account and period. The configured shares must not exceed 100%.",
 	"model_price.source_unavailable":             "The reference price source is no longer available; select another source",
 	"auth.invalid_key":                           "Invalid authorization key",
 	"auth.forbidden":                             "The current key cannot access this feature",

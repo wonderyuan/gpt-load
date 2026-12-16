@@ -410,7 +410,10 @@ export function buildAccessKeyUpdatePatch(
   const priceMultiplier = normalizePriceMultiplier(draft.price_multiplier)
   if (priceMultiplier !== base.price_multiplier) patch.price_multiplier = priceMultiplier
   const desiredCostLimits = costLimitInputs(draft.costLimitRules, true)
-  if (!equalCostLimitRules(desiredCostLimits, base.cost_limit_rules)) {
+  if (
+    !base.cost_limit_rules.some((rule) => rule.upstream) &&
+    !equalCostLimitRules(desiredCostLimits, base.cost_limit_rules)
+  ) {
     patch.cost_limit_rules = desiredCostLimits
   }
   return patch

@@ -10,21 +10,36 @@ import {
   AppSegmentedField,
   AppTextField,
 } from '@modern/components/ui'
-import { accessTime, accessUSD } from './access-key-display'
+import { accessTime, accessUSD, accessNanoUSD } from './access-key-display'
 import { periodUnits, ruleDraft, type RuleDraft } from './access-key-draft'
+import UpstreamQuotaFields from './UpstreamQuotaFields.vue'
+import { upstreamQuotaState } from './upstream-quota-presentation'
 const props = defineProps<{
   runtime?: AccessKey['cost_limit_status']
   disabled: boolean
   resetDisabled: boolean
   error?: string
+  groupId?: number
 }>()
 const rules = defineModel<RuleDraft[]>({ required: true })
 defineEmits<{ reset: [] }>()
-const { t, locale } = useI18n()
+const { t, n, locale } = useI18n()
 const units = computed(() =>
   Object.keys(periodUnits).map((value) => ({ value, label: t('accessKeys.units.' + value) })),
 )
 const byID = computed(() => new Map(props.runtime?.rules.map((rule) => [rule.id, rule])))
+const isBound = (rule: RuleDraft) =>
+  rule.id !== undefined && byID.value.get(rule.id)?.upstream !== undefined
+const quotaModes = computed(() => [
+  { value: 'fixed', label: t('accessKeys.upstreamFixed') },
+  { value: 'upstream', label: t('accessKeys.upstreamMode') },
+])
+const amount = (value: string, rule: RuleDraft) =>
+  rule.upstream?.unit === 'glm_coding_credits'
+    ? t('home.creditAmount', {
+        value: n(Number(accessNanoUSD(value)) / 10_000_000, { maximumFractionDigits: 3 }),
+      })
+    : accessUSD(value, locale.value)
 function add(kind: 'total' | 'periodic'): void {
   if (
     props.disabled ||
@@ -41,7 +56,7 @@ function add(kind: 'total' | 'periodic'): void {
   <AppFormSection :title="t('accessKeys.limits')" :hint="t('accessKeys.limitsHint')" compact>
     <template #actions
       ><AppButton
-        v-if="runtime?.rules.length"
+        v-if="runtime?.rules.some((rule) => !rule.upstream)"
         :icon="RotateCcw"
         variant="brand"
         size="xs"
@@ -50,7 +65,7 @@ function add(kind: 'total' | 'periodic'): void {
         >{{ t('accessKeys.reset') }}</AppButton
       ></template
     >
-    <div v-for="rule in rules" :key="rule.clientKey" class="modern-access-quota-rule">
+    <div v-for="(rule, index) in rules" :key="rule.clientKey" class="modern-access-quota-rule">
       <div class="modern-access-quota-fields" :class="{ 'is-total': rule.kind === 'total' }">
         <span class="modern-access-quota-kind">{{
           t(rule.kind === 'total' ? 'accessKeys.totalQuota' : 'accessKeys.periodicQuota')
@@ -58,7 +73,9 @@ function add(kind: 'total' | 'periodic'): void {
         <AppTextField
           v-model="rule.limit_usd"
           class="modern-access-quota-amount"
-          :label="t('accessKeys.amount')"
+          :label="
+            t(rule.quotaMode === 'upstream' ? 'accessKeys.upstreamSavedFixed' : 'accessKeys.amount')
+          "
           label-hidden
           :icon="DollarSign"
           inputmode="decimal"
@@ -75,7 +92,7 @@ function add(kind: 'total' | 'periodic'): void {
             label-hidden
             inputmode="decimal"
             size="xs"
-            :disabled="disabled"
+            :disabled="disabled || isBound(rule)"
             :invalid="Boolean(error)"
           />
           <AppSegmentedField
@@ -84,7 +101,7 @@ function add(kind: 'total' | 'periodic'): void {
             label-hidden
             :options="units"
             size="xs"
-            :disabled="disabled"
+            :disabled="disabled || isBound(rule)"
           />
         </div>
         <AppIconButton
@@ -96,20 +113,50 @@ function add(kind: 'total' | 'periodic'): void {
           @click="rules = rules.filter((item) => item.clientKey !== rule.clientKey)"
         />
       </div>
+      <div v-if="rule.kind === 'periodic'" class="modern-access-quota-runtime">
+        <AppSegmentedField
+          v-model="rule.quotaMode"
+          :label="t('accessKeys.upstreamModeLabel')"
+          :options="quotaModes"
+          size="xs"
+          :disabled="disabled"
+        />
+        <UpstreamQuotaFields
+          v-if="rule.quotaMode === 'upstream'"
+          v-model="rules[index]!"
+          :group-id="groupId"
+          :disabled="disabled"
+          :bound="isBound(rule)"
+        />
+      </div>
       <div v-if="rule.id && byID.get(rule.id)" class="modern-access-quota-runtime">
+        <span v-if="byID.get(rule.id)!.upstream"
+          >{{ t('accountQuotas.limit') }}
+          <strong>{{ amount(byID.get(rule.id)!.limit_usd, rule) }}</strong></span
+        >
         <span
           >{{ t('accessKeys.remaining') }}
-          <strong>{{ accessUSD(byID.get(rule.id)!.remaining_usd, locale) }}</strong></span
+          <strong>{{ amount(byID.get(rule.id)!.remaining_usd, rule) }}</strong></span
         >
-        <span>{{ t('accessKeys.used') }} {{ accessUSD(byID.get(rule.id)!.used_usd, locale) }}</span>
-        <span>{{
+        <span>{{ t('accessKeys.used') }} {{ amount(byID.get(rule.id)!.used_usd, rule) }}</span>
+        <span v-if="byID.get(rule.id)!.upstream"
+          >{{ t(upstreamQuotaState(byID.get(rule.id)!.upstream!.status)) }}
+          <template v-if="byID.get(rule.id)!.upstream!.updated_at_ms">
+            · {{ accessTime(byID.get(rule.id)!.upstream!.updated_at_ms!, locale) }}</template
+          >
+        </span>
+        <span v-if="!byID.get(rule.id)!.upstream || byID.get(rule.id)!.window_ends_at_ms">{{
           byID.get(rule.id)!.status === 'inactive'
             ? t('accessKeys.inactive')
-            : byID.get(rule.id)!.window_ends_at_ms
-              ? t('accessKeys.recovers', {
-                  time: accessTime(byID.get(rule.id)!.window_ends_at_ms, locale),
-                })
-              : t('accessKeys.noRecovery')
+            : byID.get(rule.id)!.upstream
+              ? t('accountQuotas.reset') +
+                ' · ' +
+                accessTime(byID.get(rule.id)!.window_ends_at_ms!, locale)
+              : byID.get(rule.id)!.window_ends_at_ms
+                ? t('accessKeys.recovers', {
+                    time: accessTime(byID.get(rule.id)!.window_ends_at_ms, locale),
+                  })
+                : t('accessKeys.noRecovery')
         }}</span>
       </div>
       <p v-else-if="rule.id" class="modern-access-quota-runtime">

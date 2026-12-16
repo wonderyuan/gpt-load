@@ -16,6 +16,7 @@ import {
   accessTime,
 } from '@modern/features/access-keys/access-key-display'
 import { formatNanoUSD } from '@modern/components/ui/format'
+import { upstreamQuotaState } from '@modern/features/access-keys/upstream-quota-presentation'
 
 const props = defineProps<{ row: AccessKeyRow; creditAccounting?: boolean }>()
 const { t, n, locale } = useI18n()
@@ -133,6 +134,9 @@ function percent(window?: CostWindow): number | undefined {
             size="sm"
           />
           <div class="modern-home-key-note">
+            <span v-if="windows.get(rule.id!)?.upstream">{{
+              t(upstreamQuotaState(windows.get(rule.id!)!.upstream!.status))
+            }}</span>
             <span>{{
               windows.get(rule.id!)
                 ? t('home.used', { value: money(windows.get(rule.id!)!.used_usd) })

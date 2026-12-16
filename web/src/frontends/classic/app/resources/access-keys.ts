@@ -106,7 +106,7 @@ const collectionFields = ['summary', 'items', 'pagination', 'usage_window'] as c
 const collectionSummaryFields = ['total', 'active', 'disabled'] as const
 const collectionPaginationFields = ['page', 'page_size', 'total_items', 'total_pages'] as const
 const collectionItemFields = [...metadataFields, 'expired', 'last_request_at_ms', 'usage'] as const
-const costLimitRuleFields = ['id', 'kind', 'limit_usd', 'period_seconds'] as const
+const costLimitRuleFields = ['id', 'kind', 'limit_usd', 'period_seconds', 'upstream'] as const
 const costLimitRuleStatusFields = [
   ...costLimitRuleFields,
   'used_usd',
@@ -169,15 +169,37 @@ function projectCostLimitPeriod(value: unknown, kind: AccessKeyCostLimitKind): n
   return projectSafeInteger(value, { minimum: 60, maximum: 31_536_000 })
 }
 
-export function projectAccessKeyCostLimitRule(value: unknown): AccessKeyCostLimitRuleDto {
+function projectAccessKeyCostLimitRule(
+  value: unknown,
+  effective = false,
+): AccessKeyCostLimitRuleDto {
   const record = projectRecord(value)
   assertNoSecretLikeFields(record, costLimitRuleFields)
   const kind = projectEnum(record.kind, ['total', 'periodic'] as const)
+  if (record.upstream !== undefined) {
+    const allocation = projectRecord(record.upstream)
+    assertNoSecretLikeFields(allocation, [
+      'group_id',
+      'credential_id',
+      'window_id',
+      'source_id',
+      'unit',
+      'share_ppm',
+    ])
+    if (kind !== 'periodic') invalidResponse()
+    projectSafeInteger(allocation.group_id, { minimum: 1 })
+    projectSafeInteger(allocation.credential_id, { minimum: 1 })
+    projectNonBlankTrimmedString(allocation.window_id)
+    if (allocation.source_id !== undefined) projectNonBlankTrimmedString(allocation.source_id)
+    projectEnum(allocation.unit, ['usd', 'glm_coding_credits'] as const)
+    projectSafeInteger(allocation.share_ppm, { minimum: 0, maximum: 1_000_000 })
+  }
   return {
     id: projectSafeInteger(record.id, { minimum: 1 }),
     kind,
-    limit_usd: projectUSD(record.limit_usd, true),
+    limit_usd: projectUSD(record.limit_usd, !effective),
     period_seconds: projectCostLimitPeriod(record.period_seconds, kind),
+    ...(record.upstream !== undefined ? { upstream: true } : {}),
   }
 }
 
@@ -186,9 +208,16 @@ export function projectAccessKeyCostLimitRuleStatus(
 ): AccessKeyCostLimitRuleStatusDto {
   const record = projectRecord(value)
   assertNoSecretLikeFields(record, costLimitRuleStatusFields)
-  const definition = projectAccessKeyCostLimitRule(
-    Object.fromEntries(costLimitRuleFields.map((field) => [field, record[field]])),
-  )
+  const kind = projectEnum(record.kind, ['total', 'periodic'] as const)
+  if (record.upstream !== undefined) {
+    const upstream = projectRecord(record.upstream)
+    assertNoSecretLikeFields(upstream, ['status', 'observed_at_ms', 'updated_at_ms', 'estimated'])
+    if (kind !== 'periodic') invalidResponse()
+    projectNonBlankTrimmedString(upstream.status)
+    if (upstream.observed_at_ms !== undefined) projectEpochMilliseconds(upstream.observed_at_ms)
+    if (upstream.updated_at_ms !== undefined) projectEpochMilliseconds(upstream.updated_at_ms)
+    projectBoolean(upstream.estimated)
+  }
   const windowStarted =
     record.window_started_at_ms === undefined || record.window_started_at_ms === null
       ? null
@@ -204,14 +233,18 @@ export function projectAccessKeyCostLimitRuleStatus(
     invalidResponse()
   }
   const status = projectEnum(record.status, ['available', 'inactive', 'exhausted'] as const)
-  if (definition.kind === 'total' && (windowStarted !== null || status === 'inactive')) {
+  if (kind === 'total' && (windowStarted !== null || status === 'inactive')) {
     invalidResponse()
   }
-  if (definition.kind === 'periodic' && status === 'inactive' && windowStarted !== null) {
+  if (kind === 'periodic' && status === 'inactive' && windowStarted !== null) {
     invalidResponse()
   }
   return {
-    ...definition,
+    id: projectSafeInteger(record.id, { minimum: 1 }),
+    kind,
+    limit_usd: projectUSD(record.limit_usd, record.upstream === undefined),
+    period_seconds: projectCostLimitPeriod(record.period_seconds, kind),
+    ...(record.upstream !== undefined ? { upstream: true } : {}),
     used_usd: projectUSD(record.used_usd),
     remaining_usd: projectUSD(record.remaining_usd),
     status,
@@ -249,7 +282,7 @@ export function projectAccessKeyCostLimitStatus(value: unknown): AccessKeyCostLi
     !validCostLimitRuleSet(rules) ||
     (allowed && nextAvailable !== null) ||
     (!recoverable && nextAvailable !== null) ||
-    (!allowed && recoverable && nextAvailable === null)
+    (!allowed && recoverable && nextAvailable === null && !rules.some((rule) => rule.upstream))
   ) {
     invalidResponse()
   }
@@ -262,27 +295,38 @@ export function projectAccessKeyCostLimitStatus(value: unknown): AccessKeyCostLi
   }
 }
 
-export function projectAccessKeyMetadata(value: unknown): AccessKeyDto {
+export function projectAccessKeyMetadata(value: unknown, selfView = false): AccessKeyDto {
   const record = projectRecord(value)
   assertNoSecretLikeFields(record, metadataFields)
   const maskedKey = projectString(record.masked_key)
-  const costLimitRules = projectArray(record.cost_limit_rules, projectAccessKeyCostLimitRule)
-  if (!validCostLimitRuleSet(costLimitRules)) invalidResponse()
   const costLimitStatus =
     record.cost_limit_status === undefined
       ? null
       : projectAccessKeyCostLimitStatus(record.cost_limit_status)
+  const effectiveRuleIDs = new Set(
+    selfView ? costLimitStatus?.rules.filter((rule) => rule.upstream).map((rule) => rule.id) : [],
+  )
+  const costLimitRules = projectArray(record.cost_limit_rules, (value) => {
+    const effective = effectiveRuleIDs.has(
+      projectSafeInteger(projectRecord(value).id, { minimum: 1 }),
+    )
+    return projectAccessKeyCostLimitRule(value, effective)
+  })
+  if (!validCostLimitRuleSet(costLimitRules)) invalidResponse()
   if (
     costLimitStatus !== null &&
-    JSON.stringify(costLimitRules) !==
-      JSON.stringify(
-        costLimitStatus.rules.map(({ id, kind, limit_usd, period_seconds }) => ({
-          id,
-          kind,
-          limit_usd,
-          period_seconds,
-        })),
-      )
+    (costLimitRules.length !== costLimitStatus.rules.length ||
+      costLimitRules.some((rule, index) => {
+        const status = costLimitStatus.rules[index]
+        return (
+          !status ||
+          rule.id !== status.id ||
+          rule.kind !== status.kind ||
+          rule.period_seconds !== status.period_seconds ||
+          (!selfView && rule.upstream !== status.upstream) ||
+          (!rule.upstream && rule.limit_usd !== status.limit_usd)
+        )
+      }))
   ) {
     invalidResponse()
   }
@@ -353,10 +397,22 @@ function projectAccessKeyUsage(value: unknown) {
 }
 
 export function projectAccessKeyCollectionItem(value: unknown): AccessKeyCollectionItemDto {
+  return projectAccessKeyCollectionRecord(value, false)
+}
+
+export function projectSelfAccessKeyCollectionItem(value: unknown): AccessKeyCollectionItemDto {
+  return projectAccessKeyCollectionRecord(value, true)
+}
+
+function projectAccessKeyCollectionRecord(
+  value: unknown,
+  selfView: boolean,
+): AccessKeyCollectionItemDto {
   const record = projectRecord(value)
   assertNoSecretLikeFields(record, collectionItemFields)
   const metadata = projectAccessKeyMetadata(
     Object.fromEntries(metadataFields.map((field) => [field, record[field]])),
+    selfView,
   )
   return {
     ...metadata,

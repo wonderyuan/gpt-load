@@ -100,7 +100,7 @@ func (s *Service) captureResetCreditLedgerBaseline(ctx context.Context, groupID 
 			continue
 		}
 		for _, rule := range key.CostLimitRules {
-			if rule.Kind == accessquota.KindPeriodic && slices.ContainsFunc(intent.BeforeWindows, func(window quotaResetWindow) bool {
+			if rule.Kind == accessquota.KindPeriodic && !rule.Upstream.Enabled() && slices.ContainsFunc(intent.BeforeWindows, func(window quotaResetWindow) bool {
 				return window.UniquePeriod && window.Period == rule.PeriodSeconds && resetCreditPeriodAllowed(intent.ResetKind, window.Period)
 			}) {
 				ids = append(ids, id)

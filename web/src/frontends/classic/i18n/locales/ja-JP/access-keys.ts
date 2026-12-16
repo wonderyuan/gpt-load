@@ -273,6 +273,8 @@ export default {
       rpmPlaceholder: '空欄は無制限',
       rpmDescription: '0 以上の整数を入力してください。0 は無制限です。',
       costLimits: {
+        dynamicReadOnly:
+          'このキーには上流クォータの割合設定があります。ルールは新しい画面で編集してください。',
         enableTotal: '総額上限を有効化',
         enablePeriodic: '周期上限を有効化',
         totalDescription:
