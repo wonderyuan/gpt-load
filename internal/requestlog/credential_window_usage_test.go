@@ -32,7 +32,7 @@ func TestQueryCredentialWindowUsageRequiresUnadjustedUSD(t *testing.T) {
 		row := requestLogWindowRow(id, 31, now.Add(-30*time.Minute), 100)
 		row.EstimatedCostNanoUSD = 200
 		createRequestLogQueryRow(t, db, row)
-		attempt := models.RequestLogAttempt{RequestID: id, Sequence: 1, CompletedAtMS: row.CompletedAtMS,
+		attempt := models.RequestLogAttempt{RequestID: id, Sequence: 1, CompletedAtMS: row.CompletedAtMS - 25,
 			GroupID: row.GroupID, ChannelID: row.ChannelID, CredentialID: row.CredentialID,
 			FailureCategory: "ok", Action: "terminate", PricingReceipt: encode(pricing.DefaultPriceMultiplier)}
 		if err := db.Create(&attempt).Error; err != nil {
@@ -52,6 +52,14 @@ func TestQueryCredentialWindowUsageRequiresUnadjustedUSD(t *testing.T) {
 	changed, err := service.QueryCredentialWindowUsage(t.Context(), query)
 	if err != nil || changed.DataComplete {
 		t.Fatalf("adjusted receipt must reject the window: %#v, %v", changed, err)
+	}
+	if err := db.Model(&models.RequestLog{}).Where("id = ?", "00000000-0000-4000-8000-000000000000").
+		Update("usage_state", string(usage.StatePartial)).Error; err != nil {
+		t.Fatal(err)
+	}
+	incomplete, err := service.QueryCredentialWindowUsage(t.Context(), query)
+	if err != nil || incomplete.DataComplete || incomplete.PartialCount != 1 {
+		t.Fatalf("partial usage must remain visible and reject the window: %#v, %v", incomplete, err)
 	}
 	query.RequireUnadjustedUSD = false
 	unchanged, err := service.QueryCredentialWindowUsage(t.Context(), query)

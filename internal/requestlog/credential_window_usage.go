@@ -73,7 +73,11 @@ func (service *Service) QueryCredentialWindowUsage(
 			result, queryErr = service.queryCredentialHourlyUsage(connection, input)
 		}
 		if queryErr == nil && input.RequireUnadjustedUSD && result.DataComplete {
-			result.DataComplete, queryErr = service.checkUnadjustedCredentialUsage(connection, input, result)
+			if result.RequestCount < 10 || result.UsageMissingCount != 0 || result.PartialCount != 0 || result.UnpricedRequestCount != 0 || result.PricingPartialCount != 0 {
+				result.DataComplete = false
+			} else {
+				result.DataComplete, queryErr = service.checkUnadjustedCredentialUsage(connection, input, result)
+			}
 		}
 		return queryErr
 	})
@@ -103,7 +107,7 @@ func (service *Service) checkUnadjustedCredentialUsage(db *gorm.DB, input Creden
 	}
 	if err := db.Model(&models.RequestLog{}).
 		Select("request_logs.id, request_logs.estimated_cost_nano_usd AS cost, a.pricing_receipt AS receipt").
-		Joins("LEFT JOIN request_log_attempts a ON a.request_id = request_logs.id AND a.credential_id = request_logs.credential_id AND a.group_id = request_logs.group_id AND a.pricing_receipt IS NOT NULL").
+		Joins("LEFT JOIN request_log_attempts a ON a.request_id = request_logs.id AND a.credential_id IN (request_logs.credential_id) AND a.group_id IN (request_logs.group_id) AND a.pricing_receipt IS NOT NULL").
 		Where("request_logs.credential_id = ? AND request_logs.completed_at_ms >= ? AND request_logs.completed_at_ms < ? AND request_logs.operation <> ?",
 			input.CredentialID, input.FromMS, input.ToMS, string(execution.OperationWebSearch)).
 		Where("request_logs.cost_state = ?", string(pricing.CostStatePriced)).

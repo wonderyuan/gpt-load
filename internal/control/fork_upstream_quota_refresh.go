@@ -247,6 +247,10 @@ func (s *Service) recalculateUpstreamQuotas(ctx context.Context, target observat
 		if err != nil {
 			return false, false, err
 		}
+		if !budget.Suspended && budget.TotalNanoUSD == 0 && !budget.Exhausted && status == "" &&
+			sample.observedAtMS >= budget.ObservedAtMS && sample.endMS == budget.EndsAtMS && !overlappingReset {
+			continue
+		}
 		if status != "" || sample.version != budget.ObservationVersion || sample.observedAtMS != budget.ObservedAtMS || sample.endMS != budget.EndsAtMS || overlappingReset {
 			if target.credentialID != 0 {
 				return false, true, nil
