@@ -92,12 +92,13 @@ type Service struct {
 		*models.ControlOperation,
 		operationStage,
 	) error
-	operationRecoveryWake chan struct{}
-	writeMu               sync.RWMutex
-	resetCreditActionMu   sync.Mutex
-	observationMu         sync.Mutex
-	observationFlights    map[observationFlightKey]*observationFlight
-	observationSemaphore  chan struct{}
+	operationRecoveryWake    chan struct{}
+	writeMu                  sync.RWMutex
+	resetCreditActionMu      sync.Mutex
+	observationMu            sync.Mutex
+	observationFlights       map[observationFlightKey]*observationFlight
+	observationSemaphore     chan struct{}
+	upstreamQuotaRefreshGate chan struct{}
 }
 
 type credentialRuntimeRetirer interface {
@@ -272,10 +273,11 @@ func NewService(
 			}
 			return capability.Consume(ctx, credential, target, request)
 		},
-		now:                   time.Now,
-		operationRecoveryWake: make(chan struct{}, 1),
-		observationFlights:    make(map[observationFlightKey]*observationFlight),
-		observationSemaphore:  make(chan struct{}, 1),
+		now:                      time.Now,
+		operationRecoveryWake:    make(chan struct{}, 1),
+		observationFlights:       make(map[observationFlightKey]*observationFlight),
+		observationSemaphore:     make(chan struct{}, 1),
+		upstreamQuotaRefreshGate: make(chan struct{}, 1),
 	}
 	if cfg != nil {
 		service.environmentProxy = outboundproxy.Environment()

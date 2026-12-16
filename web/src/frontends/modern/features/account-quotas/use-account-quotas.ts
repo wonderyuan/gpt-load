@@ -390,6 +390,7 @@ export function useAccountQuotaSync() {
   const syncing = ref(false)
   const active = ref('')
   const errors = ref(new Set<string>())
+  const warnings = ref(new Map<string, string>())
   const failedReads = ref(false)
   const controller = new AbortController()
   const identity = (item: AccountQuotaItem) => `${item.groupID}:${item.credential.id}`
@@ -420,14 +421,21 @@ export function useAccountQuotaSync() {
         async (item) => {
           active.value = identity(item)
           errors.value.delete(active.value)
+          warnings.value.delete(active.value)
           const observation = await refreshCredentialQuota(
             client,
             item.groupID,
             item.credential.id,
             controller.signal,
           )
-          if (allowed() && (!observation || ['error', 'unavailable'].includes(observation.state)))
+          if (!allowed()) return
+          if (!observation || ['error', 'unavailable'].includes(observation.state)) {
             errors.value.add(identity(item))
+          } else if (observation.upstreamQuotaRefresh === 'failed') {
+            warnings.value.set(identity(item), 'accountQuotas.syncBudgetFailed')
+          } else if (observation.error === 'observation_partial') {
+            warnings.value.set(identity(item), 'accountQuotas.syncPartial')
+          }
         },
         (item) => errors.value.add(identity(item)),
         allowed,
@@ -438,6 +446,9 @@ export function useAccountQuotaSync() {
         // These GETs read stored observations only; none triggers an upstream quota refresh.
         const results = await Promise.allSettled([
           queryClient.invalidateQueries({ queryKey: accountQuotasKey }, { throwOnError: true }),
+          queryClient.invalidateQueries({ queryKey: keyQuotasKey }, { throwOnError: true }),
+          queryClient.invalidateQueries({ queryKey: accessKeysKey }),
+          queryClient.invalidateQueries({ queryKey: ['modern', 'access-key-detail'] }),
           ...[...new Set(targets.map((item) => item.groupID))].map((id) =>
             queryClient.invalidateQueries({ queryKey: groupCredentialsKey(id) }),
           ),
@@ -452,5 +463,5 @@ export function useAccountQuotaSync() {
       syncing.value = false
     }
   }
-  return { syncing, active, errors, failedReads, identity, sync }
+  return { syncing, active, errors, warnings, failedReads, identity, sync }
 }

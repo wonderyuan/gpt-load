@@ -182,6 +182,7 @@ const observationFields = [
   'observed_at_ms',
   'last_attempt_at_ms',
   'last_error_code',
+  'upstream_quota_refresh',
 ] as const
 const observationSnapshotFields = [
   'subscription',
@@ -550,6 +551,15 @@ function projectObservation(value: unknown): CredentialObservationDto {
     ...(record.last_error_code === undefined
       ? {}
       : { last_error_code: projectString(record.last_error_code) }),
+    ...(record.upstream_quota_refresh === undefined
+      ? {}
+      : {
+          upstream_quota_refresh: projectEnum(record.upstream_quota_refresh, [
+            'recalculated',
+            'not_configured',
+            'failed',
+          ] as const),
+        }),
   }
 }
 

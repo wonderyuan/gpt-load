@@ -1,16 +1,24 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"gpt-load/internal/accessquota"
+	"gpt-load/internal/channel"
+	"gpt-load/internal/platform/config"
 	"gpt-load/internal/state"
 	"gpt-load/internal/storage/models"
+	subscriptionruntime "gpt-load/internal/subscription/runtime"
 )
 
 func seedUpstreamQuotaObservation(t *testing.T, fixture serviceFixture, credentialID uint, at, end time.Time, ratio float64) {
@@ -107,8 +115,8 @@ func TestUpstreamQuotaRefreshChangesEstimatesWithoutChangingRuleAndRestoresBudge
 	if got := restarted.Snapshot(created.ID, now).Rules[0]; got.EffectiveLimitNanoUSD != 90_000_000_000 || got.UsedNanoUSD != 50_000_000_000 || got.UpstreamView.Status != "last_trusted" {
 		t.Fatalf("restart fallback: %#v", got)
 	}
-	if restarted.Check(created.ID, end).Allowed {
-		t.Fatal("expired data entered new window")
+	if got := restarted.Snapshot(created.ID, end).Rules[0]; got.EffectiveLimitNanoUSD != 12_000_000_000 || got.UsedNanoUSD != 0 || got.Status != accessquota.RuleStatusInactive {
+		t.Fatalf("expired trusted amount or usage entered fallback window: %#v", got)
 	}
 	now = end.Add(time.Minute)
 	if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
@@ -119,8 +127,8 @@ func TestUpstreamQuotaRefreshChangesEstimatesWithoutChangingRuleAndRestoresBudge
 	if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := restarted.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "overlapping_window" || got.Status != accessquota.RuleStatusExhausted {
-		t.Fatalf("uncertain reset must not reopen the expired window: %#v", got)
+	if got := restarted.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "fallback:overlapping_window" || got.EffectiveLimitNanoUSD != 12_000_000_000 || got.UsedNanoUSD != 0 {
+		t.Fatalf("uncertain reset must use a separate fixed fallback: %#v", got)
 	}
 	seedUpstreamQuotaObservation(t, fixture, credentialID, now, end.Add(5*time.Hour), .20)
 	if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
@@ -128,6 +136,87 @@ func TestUpstreamQuotaRefreshChangesEstimatesWithoutChangingRuleAndRestoresBudge
 	}
 	if got := restarted.Snapshot(created.ID, now).Rules[0]; got.Status != accessquota.RuleStatusAvailable || got.UsedNanoUSD != 0 {
 		t.Fatalf("trusted next official window: %#v", got)
+	}
+}
+
+func TestManualUpstreamQuotaRefreshPublishesBeforeAdminResponse(t *testing.T) {
+	initControlI18n(t)
+	fixture, groupID, credentialID := newSubscriptionCredentialFixture(t)
+	now := time.Unix(1_800_000_000, 0)
+	end := now.Add(time.Hour)
+	fixture.service.now = func() time.Time { return now }
+	seedUpstreamQuotaObservation(t, fixture, credentialID, now.Add(-time.Minute), end, .20)
+	created, err := fixture.service.CreateAccessKey(t.Context(), upstreamQuotaCreateRequest("manual", groupID, credentialID, 900_000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherGroup, otherCredential := createHomeSubscriptionCredential(t, fixture, "other-source", "other-source", "other@example.com")
+	seedUpstreamQuotaObservation(t, fixture, otherCredential.ID, now.Add(-time.Minute), end, .20)
+	if _, err := fixture.service.CreateAccessKey(t.Context(), upstreamQuotaCreateRequest("unrelated", otherGroup, otherCredential.ID, 900_000)); err != nil {
+		t.Fatal(err)
+	}
+	runtime := fixture.service.accessQuota
+	ticket, decision := runtime.Admit(created.ID, now)
+	if !decision.Allowed {
+		t.Fatal("missing estimates blocked a configured fallback")
+	}
+	runtime.Complete(ticket, 2_000_000_000)
+	reader := &forkCycleUsageReader{result: forkCycleUsage(20_000_000_000)}
+	reader.result.RequestCount = 20
+	fixture.service.credentialWindowUsage = reader
+	window := forkCycleWindow("provider-window", 18000, end.UnixMilli(), .20)
+	fail, partial, quotaObserved := false, false, true
+	fixture.service.observeSubscriptionAccount = func(context.Context, channel.ID, subscriptionruntime.Credential, subscriptionruntime.Target) (subscriptionruntime.Observation, error) {
+		if fail {
+			return subscriptionruntime.Observation{}, errors.New("provider error")
+		}
+		windows := []ObservationQuotaWindow{}
+		if quotaObserved {
+			windows = append(windows, window)
+		}
+		return subscriptionruntime.Observation{QuotaObserved: quotaObserved, QuotaObservedAt: now, Partial: partial,
+			Payload: []byte(observationJSON(t, CredentialObservationSnapshot{QuotaWindows: windows}))}, nil
+	}
+	engine := gin.New()
+	NewServer(&config.Config{AuthKey: authTestKey}, fixture.service).RegisterRoutes(engine)
+	path := fmt.Sprintf("/api/groups/%d/credentials/%d/observation-refresh", groupID, credentialID)
+	sync := func(code int, contains string) {
+		t.Helper()
+		result := performForkOverviewMutation(engine, http.MethodPost, path, authTestKey, `{}`)
+		if result.Code != code || !strings.Contains(result.Body.String(), contains) {
+			t.Fatalf("sync status = %d, body = %s", result.Code, result.Body)
+		}
+	}
+	now = now.Add(time.Minute)
+	sync(http.StatusOK, `"upstream_quota_refresh":"recalculated"`)
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "current" || got.EffectiveLimitNanoUSD != 90_000_000_000 || got.UsedNanoUSD != 2_000_000_000 {
+		t.Fatalf("manual sync didn't immediately publish or carry forward usage: %#v", got)
+	}
+	if budgets := runtime.UpstreamBudgets(); len(budgets) != 1 {
+		t.Fatalf("sync evaluated an unrelated binding: %d budgets", len(budgets))
+	}
+	if result := performHomeRequest(engine, "/api/fork/key-quotas", authTestKey); result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"limit_usd":"90"`) {
+		t.Fatalf("Key quota overview not immediately updated: %d", result.Code)
+	}
+	partial, quotaObserved = true, false
+	now = now.Add(time.Minute)
+	sync(http.StatusOK, `"last_error_code":"observation_partial"`)
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.EffectiveLimitNanoUSD != 90_000_000_000 || got.UpstreamView.Status != "last_trusted:partial_observation" {
+		t.Fatalf("incomplete sync changed usable trusted quota: %#v", got)
+	}
+	fail = true
+	now = now.Add(time.Minute)
+	sync(http.StatusBadGateway, `"code":"BAD_GATEWAY"`)
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.EffectiveLimitNanoUSD != 90_000_000_000 || got.UpstreamView.Status != "last_trusted:partial_observation" {
+		t.Fatalf("failed sync overwrote the previous budget: %#v", got)
+	}
+	fail, partial, quotaObserved = false, false, true
+	window.State = "exhausted"
+	reader.err = errors.New("no reliable usage")
+	now = now.Add(time.Minute)
+	sync(http.StatusOK, `"upstream_quota_refresh":"recalculated"`)
+	if got := runtime.Snapshot(created.ID, now); got.Allowed || got.Rules[0].UpstreamView.Status != "upstream_exhausted" {
+		t.Fatalf("explicit upstream exhaustion must block even with no valid estimate: %#v", got)
 	}
 }
 

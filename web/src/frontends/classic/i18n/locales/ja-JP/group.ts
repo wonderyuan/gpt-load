@@ -592,6 +592,7 @@ export default {
         dailyIncomplete:
           '統計データが 24 時間全体をカバーしていないため、件数が少なく出る場合があります',
         syncFailed: 'アカウント情報を同期できません',
+        syncBudgetFailed: 'アカウントの観測は保存しましたが、キーの割当は更新できませんでした。',
         moreActions: 'その他の操作',
         autoRenews: '使用時に自動更新',
         resetCredits: 'リセットクレジット',

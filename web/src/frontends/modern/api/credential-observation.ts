@@ -45,6 +45,7 @@ export interface CredentialObservation {
   state: 'fresh' | 'stale' | 'refreshing' | 'error' | 'unavailable'
   observedAt: number | null
   error?: string
+  upstreamQuotaRefresh?: 'recalculated' | 'not_configured' | 'failed'
   plan: string
   planLevel?: 'free' | 'standard' | 'premium' | 'elite'
   organization: string
@@ -108,6 +109,10 @@ export function readObservation(value: unknown): CredentialObservation | undefin
     state: oneOf(data.state, ['fresh', 'stale', 'refreshing', 'error', 'unavailable']),
     observedAt: data.observed_at_ms == null ? null : integer(data.observed_at_ms),
     error: data.last_error_code === undefined ? undefined : text(data.last_error_code),
+    upstreamQuotaRefresh:
+      data.upstream_quota_refresh === undefined
+        ? undefined
+        : oneOf(data.upstream_quota_refresh, ['recalculated', 'not_configured', 'failed'] as const),
     plan: plan?.name == null ? '' : text(plan.name),
     planLevel: planLevels.find((level) => level === plan?.level),
     organization: account?.organization_name == null ? '' : text(account.organization_name),

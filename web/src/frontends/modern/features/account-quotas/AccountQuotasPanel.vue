@@ -139,6 +139,7 @@ defineExpose({
             :syncing="sync.syncing.value || reset.pending.value"
             :active="sync.active.value === sync.identity(item)"
             :failed="sync.errors.value.has(sync.identity(item))"
+            :sync-warning="sync.warnings.value.get(sync.identity(item))"
             :reading="accounts.isFetching.value"
             :reset-supported="reset.supported(item)"
             :reset-allowed="

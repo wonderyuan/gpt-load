@@ -285,6 +285,7 @@ export interface CredentialObservationDto {
   observed_at_ms: number | null
   last_attempt_at_ms: number | null
   last_error_code?: string
+  upstream_quota_refresh?: 'recalculated' | 'not_configured' | 'failed'
 }
 
 export interface CredentialResetCreditConsumeDto {

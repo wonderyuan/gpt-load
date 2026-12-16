@@ -757,6 +757,8 @@ async function refreshObservation(item: CredentialItemDto): Promise<void> {
     )
     clearDetailState(item.credential_id)
     await reconcileItem({ ...item, observation }, true)
+    if (observation.upstream_quota_refresh === 'failed')
+      setObservationError(item.credential_id, t('group.credentials.subscription.syncBudgetFailed'))
   } catch (cause) {
     setObservationError(
       item.credential_id,
@@ -1014,6 +1016,15 @@ async function syncSelectedObservations(): Promise<void> {
         )
         clearDetailState(item.credential_id)
         await cacheObservation(item, observation)
+        if (observation.upstream_quota_refresh === 'failed') {
+          failed += 1
+          failedIDs.add(item.credential_id)
+          setObservationError(
+            item.credential_id,
+            t('group.credentials.subscription.syncBudgetFailed'),
+          )
+          continue
+        }
         succeeded += 1
       } catch (cause) {
         failed += 1

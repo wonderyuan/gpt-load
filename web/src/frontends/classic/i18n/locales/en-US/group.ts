@@ -586,6 +586,7 @@ export default {
         dailyFailureSummary: '24h failure',
         dailyIncomplete: 'Statistics do not cover the full 24 hours, so the counts may be low',
         syncFailed: 'Unable to sync account information',
+        syncBudgetFailed: 'Account observation was saved, but key budgets could not be updated.',
         moreActions: 'More actions',
         autoRenews: 'renews when used',
         resetCredits: 'Reset credits',

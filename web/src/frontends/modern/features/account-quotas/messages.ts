@@ -98,6 +98,8 @@ export const zhCN = {
   syncPage: '同步本页额度',
   syncAccount: '同步 {name} 的额度',
   syncFailed: '此账号同步失败，保留上次观测。请稍后单独重试。',
+  syncPartial: '上游只返回了部分数据；未更新的周期继续使用原有可信额度或 Key 保底。',
+  syncBudgetFailed: '账号观测已保存，但 Key 动态额度暂未更新；可重试或等待后台更新。',
   loadFailed: '额度概览加载失败',
   staleRead: '最新数据读取失败，当前显示上次缓存；不代表同步成功。',
   empty: '暂无账号或凭据',
@@ -230,6 +232,10 @@ export const enUS: typeof zhCN = {
   syncAccount: 'Sync quota for {name}',
   syncFailed:
     'Sync failed for this account. The previous observation is retained. Retry individually later.',
+  syncPartial:
+    'The provider returned partial data. Other windows retain a trusted budget or use the key fallback.',
+  syncBudgetFailed:
+    'The account observation was saved, but key budgets could not be updated. Retry or wait for the background refresh.',
   loadFailed: 'Could not load quota overview',
   staleRead:
     'Latest data could not be read. Showing cached observations, not confirmation of a successful sync.',
@@ -363,6 +369,10 @@ export const jaJP: typeof zhCN = {
   syncAccount: '{name} のクォータを同期',
   syncFailed:
     'このアカウントの同期に失敗しました。以前の観測を保持します。後で個別に再試行してください。',
+  syncPartial:
+    '上流から一部のデータのみ取得しました。未更新の期間は確認済みの割当またはキーの予備上限を使用します。',
+  syncBudgetFailed:
+    'アカウントの観測は保存しましたが、キーの割当は更新できませんでした。再試行するか次の自動更新をお待ちください。',
   loadFailed: 'クォータ一覧の読み込みに失敗しました',
   staleRead: '最新データを読み込めませんでした。キャッシュを表示中で、同期成功を意味しません。',
   empty: 'アカウントまたは認証情報がありません',

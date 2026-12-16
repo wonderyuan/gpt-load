@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
 	"gpt-load/internal/apikeyobservation"
@@ -95,12 +96,13 @@ type credentialObservationSnapshotRecord struct {
 }
 
 type CredentialObservationResponse struct {
-	State              string                         `json:"state"`
-	Snapshot           *CredentialObservationSnapshot `json:"snapshot"`
-	ObservationVersion uint64                         `json:"observation_version"`
-	ObservedAtMS       *int64                         `json:"observed_at_ms"`
-	LastAttemptAtMS    *int64                         `json:"last_attempt_at_ms"`
-	LastErrorCode      string                         `json:"last_error_code,omitempty"`
+	State                string                         `json:"state"`
+	Snapshot             *CredentialObservationSnapshot `json:"snapshot"`
+	ObservationVersion   uint64                         `json:"observation_version"`
+	ObservedAtMS         *int64                         `json:"observed_at_ms"`
+	LastAttemptAtMS      *int64                         `json:"last_attempt_at_ms"`
+	LastErrorCode        string                         `json:"last_error_code,omitempty"`
+	UpstreamQuotaRefresh string                         `json:"upstream_quota_refresh,omitempty"`
 }
 
 type CredentialDetailResponse struct {
@@ -228,7 +230,7 @@ func (s *Service) refreshCredentialObservationOnce(
 	mode observationRefreshMode,
 	flight *observationFlight,
 	expectedTarget *models.Group,
-) (CredentialObservationResponse, error) {
+) (result CredentialObservationResponse, resultErr error) {
 	group, credential, previous, err := s.loadObservationTarget(ctx, groupID, credentialID)
 	if err != nil {
 		return CredentialObservationResponse{}, err
@@ -335,6 +337,24 @@ func (s *Service) refreshCredentialObservationOnce(
 	if !observation.QuotaObservedAt.IsZero() {
 		quotaObservedMS = max(attemptMS, min(completedMS, observation.QuotaObservedAt.UnixMilli()))
 	}
+	committed := false
+	defer func() {
+		if !committed || resultErr != nil || mode != observationRefreshManual {
+			return
+		}
+		refresh, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		refreshed, err := s.refreshUpstreamQuotasForTarget(refresh, observationFlightKey{groupID: groupID, credentialID: credentialID})
+		switch {
+		case err != nil:
+			result.UpstreamQuotaRefresh = "failed"
+			logrus.WithField("event", "control.upstream_quota_sync_refresh_failed").Warn("upstream quota budgets not refreshed after observation sync")
+		case refreshed:
+			result.UpstreamQuotaRefresh = "recalculated"
+		default:
+			result.UpstreamQuotaRefresh = "not_configured"
+		}
+	}()
 	// 网络请求期间允许编辑分组；迟到结果不得写入新目标的观测或运行态。
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -437,7 +457,7 @@ func (s *Service) refreshCredentialObservationOnce(
 				snapshot.QuotaWindows,
 				observation.ObservedQuotaScopes,
 			)
-			if preservedPrevious || len(snapshot.QuotaWindowObservedAtMS) != 0 {
+			if preservedPrevious || observation.Partial || len(snapshot.QuotaWindowObservedAtMS) != 0 {
 				snapshot.QuotaWindowObservedAtMS = scopedObservationQuotaTimes(snapshot.QuotaWindows, len(freshWindows), quotaObservedMS, previousSnapshot)
 			}
 			switch {
@@ -519,6 +539,7 @@ func (s *Service) refreshCredentialObservationOnce(
 		if err := s.upsertCredentialObservation(ctx, row); err != nil {
 			return CredentialObservationResponse{}, err
 		}
+		committed = true
 		response := mapCredentialObservation(row)
 		s.applyCredentialQuotaObservation(credentialID, &response)
 		if mode != observationRefreshAfterReset && previousQuotaFresh &&

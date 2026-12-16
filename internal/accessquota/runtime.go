@@ -277,15 +277,19 @@ func (runtime *Runtime) Admit(accessKeyID uint, now time.Time) (Ticket, Decision
 	dirty := false
 	for _, rule := range entry.rules {
 		if rule.definition.Upstream.Enabled() {
-			budget := budgets[rule.definition.Upstream.Source]
-			if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS != budget.EndsAtMS {
-				if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS <= budget.StartedAtMS {
+			view := upstreamRuleView(rule, nowMS, budgets)
+			if view.Status == RuleStatusInactive {
+				endsAt := now.Add(time.Duration(rule.definition.PeriodSeconds) * time.Second).UnixMilli()
+				view.WindowStartedAtMS, view.WindowEndsAtMS = &nowMS, &endsAt
+			}
+			if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS != *view.WindowEndsAtMS {
+				if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS <= *view.WindowStartedAtMS {
 					rule.usedNanoUSD = 0
 					if rule.windowGeneration < math.MaxUint64 {
 						rule.windowGeneration++
 					}
 				}
-				rule.windowStartedAtMS, rule.windowEndsAtMS = &budget.StartedAtMS, &budget.EndsAtMS
+				rule.windowStartedAtMS, rule.windowEndsAtMS = view.WindowStartedAtMS, view.WindowEndsAtMS
 				advanceVersion(rule)
 				dirty = true
 			}

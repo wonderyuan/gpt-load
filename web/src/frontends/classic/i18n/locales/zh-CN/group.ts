@@ -566,6 +566,7 @@ export default {
         dailyFailureSummary: '24 小时失败',
         dailyIncomplete: '统计数据未覆盖完整 24 小时，计数可能偏低',
         syncFailed: '无法同步账号信息',
+        syncBudgetFailed: '账号观测已保存，但 Key 动态额度暂未更新。',
         moreActions: '更多操作',
         autoRenews: '使用时自动续期',
         resetCredits: '重置卡',

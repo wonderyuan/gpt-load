@@ -38,6 +38,7 @@ const props = withDefaults(
     syncing: boolean
     active: boolean
     failed: boolean
+    syncWarning?: string
     reading: boolean
     resetSupported: boolean
     resetAllowed: (kind?: ResetCreditKind) => boolean
@@ -237,6 +238,9 @@ async function setAutoResetCredit(enabled: boolean): Promise<void> {
     </header>
     <p v-if="failed" class="modern-account-quota-error" role="alert">
       {{ t('accountQuotas.syncFailed') }}
+    </p>
+    <p v-else-if="syncWarning" class="modern-account-quota-note" role="status">
+      {{ t(syncWarning) }}
     </p>
     <p v-if="!item.quotaSupported" class="modern-account-quota-note">
       {{ t('accountQuotas.unsupported') }}

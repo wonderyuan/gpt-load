@@ -36,6 +36,7 @@ func (source UpstreamSource) Allows(groupID, credentialID uint, identity uint64)
 type UpstreamBudget struct {
 	ObservationVersion uint64
 	Suspended          bool
+	Exhausted          bool
 	StartedAtMS        int64
 	EndsAtMS           int64
 	ObservedAtMS       int64
@@ -117,33 +118,55 @@ func upstreamRuleView(rule *runtimeRule, nowMS int64, budgets map[UpstreamSource
 	info := &UpstreamView{Status: budget.Status, ObservedAtMS: budget.ObservedAtMS, UpdatedAtMS: budget.UpdatedAtMS, Estimated: budget.Estimated}
 	view := RuleView{Rule: rule.definition, Status: RuleStatusExhausted, UpstreamView: info, WindowGeneration: rule.windowGeneration}
 	view.UsedNanoUSD = rule.usedNanoUSD
-	if budget.Suspended || budget.StartedAtMS <= 0 || budget.EndsAtMS-budget.StartedAtMS != allocation.Source.PeriodSeconds*int64(time.Second/time.Millisecond) ||
-		nowMS < budget.StartedAtMS || nowMS >= budget.EndsAtMS {
-		if info.Status == "" || info.Status == "current" || info.Status == "last_trusted" {
-			info.Status = "awaiting_window"
-		}
-		if allocation.SharePPM == 0 {
-			info.Status = "zero_share"
-		}
-		return view
-	}
-	view.WindowStartedAtMS, view.WindowEndsAtMS = &budget.StartedAtMS, &budget.EndsAtMS
 	if allocation.SharePPM == 0 {
 		info.Status = "zero_share"
-		view.WindowStartedAtMS, view.WindowEndsAtMS = nil, nil
 		return view
 	}
-	if budget.StartedAtMS < allocation.StartAfterMS && (rule.windowStartedAtMS == nil ||
-		*rule.windowStartedAtMS > budget.StartedAtMS || *rule.windowEndsAtMS <= budget.StartedAtMS) {
-		info.Status = "waiting_for_aligned_window"
+	if budget.Suspended {
 		return view
+	}
+	periodMS := allocation.Source.PeriodSeconds * time.Second.Milliseconds()
+	aligned := budget.StartedAtMS > 0 && budget.EndsAtMS-budget.StartedAtMS == periodMS &&
+		budget.StartedAtMS <= nowMS && nowMS < budget.EndsAtMS
+	if aligned && budget.Exhausted {
+		info.Status = "upstream_exhausted"
+		view.WindowStartedAtMS, view.WindowEndsAtMS = &budget.StartedAtMS, &budget.EndsAtMS
+		view.EffectiveLimitNanoUSD = shareAmount(budget.TotalNanoUSD, allocation.SharePPM)
+		if rule.windowEndsAtMS != nil && *rule.windowEndsAtMS <= budget.StartedAtMS {
+			view.UsedNanoUSD = 0
+		}
+		return view
+	}
+	start, end := budget.StartedAtMS, budget.EndsAtMS
+	limit := shareAmount(budget.TotalNanoUSD, allocation.SharePPM)
+	if aligned && budget.StartedAtMS < allocation.StartAfterMS && (rule.windowStartedAtMS == nil || *rule.windowEndsAtMS <= budget.StartedAtMS) {
+		aligned = false
+	}
+	if !aligned || budget.TotalNanoUSD <= 0 {
+		reason := info.Status
+		if !aligned && budget.StartedAtMS <= nowMS && nowMS < budget.EndsAtMS {
+			reason = "waiting_for_aligned_window"
+		} else if reason == "" || reason == "current" || reason == "upstream_exhausted" || reason == "last_trusted" {
+			reason = "awaiting_window"
+		}
+		info.Status = "fallback:" + reason
+		info.Estimated = true
+		limit = rule.definition.LimitNanoUSD
+		if !aligned {
+			if periodicInactive(rule, nowMS) {
+				if rule.inFlight != 0 {
+					info.Status = "settling_previous_window"
+					return view
+				}
+				view.Status, view.UsedNanoUSD = RuleStatusInactive, 0
+				view.EffectiveLimitNanoUSD, view.RemainingNanoUSD = limit, limit
+				return view
+			}
+			start, end = *rule.windowStartedAtMS, *rule.windowEndsAtMS
+		}
 	}
 	if rule.windowStartedAtMS != nil {
-		if *rule.windowStartedAtMS > budget.StartedAtMS {
-			info.Status = "waiting_for_aligned_window"
-			return view
-		}
-		if *rule.windowEndsAtMS <= budget.StartedAtMS {
+		if *rule.windowEndsAtMS <= start {
 			if rule.inFlight != 0 {
 				info.Status = "settling_previous_window"
 				return view
@@ -151,7 +174,8 @@ func upstreamRuleView(rule *runtimeRule, nowMS int64, budgets map[UpstreamSource
 			view.UsedNanoUSD = 0
 		}
 	}
-	view.EffectiveLimitNanoUSD = shareAmount(budget.TotalNanoUSD, allocation.SharePPM)
+	view.WindowStartedAtMS, view.WindowEndsAtMS = &start, &end
+	view.EffectiveLimitNanoUSD = limit
 	view.RemainingNanoUSD = remaining(view.EffectiveLimitNanoUSD, view.UsedNanoUSD)
 	if view.RemainingNanoUSD > 0 {
 		view.Status = RuleStatusAvailable

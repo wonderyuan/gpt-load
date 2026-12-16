@@ -18,8 +18,8 @@ func TestUpstreamBudgetPreservesAdmissionsAcrossResizeAndCutover(t *testing.T) {
 	start := time.Unix(6_000, 0)
 	end := start.Add(600 * time.Second)
 	now := start.Add(time.Minute)
-	if runtime.Check(1, now).Allowed {
-		t.Fatal("admitted without a trusted window")
+	if view := runtime.Snapshot(1, now); !view.Allowed || view.Rules[0].UpstreamView.Status != "fallback:awaiting_window" {
+		t.Fatal("expected fixed fallback without a trusted window")
 	}
 	publish := func(first, last time.Time, total int64) {
 		runtime.PublishUpstreamBudgets(map[UpstreamSource]UpstreamBudget{source: {StartedAtMS: first.UnixMilli(), EndsAtMS: last.UnixMilli(), TotalNanoUSD: total}})
@@ -143,5 +143,48 @@ func TestUpstreamAllocationSwitchBackWaitsForExpiredWindowSettlement(t *testing.
 	}
 	if _, decision := runtime.Admit(1, end); !decision.Allowed {
 		t.Fatal("fixed admission did not resume")
+	}
+}
+
+func TestUpstreamFallbackUsesOneLedgerAndDoesNotBypassExhaustion(t *testing.T) {
+	source := UpstreamSource{GroupID: 1, CredentialID: 2, Identity: 3, Account: "account", WindowID: "cycle", Unit: "usd", PeriodSeconds: 600}
+	rule := Rule{ID: 1, Revision: 1, Kind: KindPeriodic, LimitNanoUSD: 350, PeriodSeconds: 600,
+		Upstream: UpstreamAllocation{Source: source, SharePPM: 900_000}}
+	runtime := NewRuntime()
+	if err := runtime.Reconcile(map[uint][]Rule{1: {rule}}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(6_000, 0)
+	end := start.Add(10 * time.Minute)
+	if got := runtime.Snapshot(1, start); !got.Allowed || got.Rules[0].EffectiveLimitNanoUSD != 350 || got.Rules[0].WindowStartedAtMS != nil {
+		t.Fatalf("fallback incorrectly multiplies the configured fixed amount or starts on read: %#v", got)
+	}
+	first, firstDecision := runtime.Admit(1, start)
+	open, openDecision := runtime.Admit(1, start.Add(time.Minute))
+	if !firstDecision.Allowed || !openDecision.Allowed {
+		t.Fatal("cold start must permit requests within the cap")
+	}
+	runtime.Complete(first, 350)
+	if runtime.Check(1, start.Add(time.Minute)).Allowed || runtime.Check(1, end).Allowed {
+		t.Fatal("limit exceeded or previous in-flight charge bypassed")
+	}
+	runtime.Complete(open, 10)
+	if got := runtime.Snapshot(1, end); !got.Allowed || got.Rules[0].UsedNanoUSD != 0 || got.Rules[0].EffectiveLimitNanoUSD != 350 {
+		t.Fatalf("expired expense leaked or new fallback did not reopen: %#v", got)
+	}
+	later, _ := runtime.Admit(1, end)
+	runtime.Complete(later, 100)
+	budget := UpstreamBudget{StartedAtMS: end.Add(time.Minute).UnixMilli(), EndsAtMS: end.Add(11 * time.Minute).UnixMilli(), TotalNanoUSD: 400, Status: "current"}
+	runtime.PublishUpstreamBudgets(map[UpstreamSource]UpstreamBudget{source: budget})
+	now := end.Add(2 * time.Minute)
+	if got := runtime.Snapshot(1, now); !got.Allowed || got.Rules[0].UsedNanoUSD != 100 || got.Rules[0].EffectiveLimitNanoUSD != 360 {
+		t.Fatalf("trusted estimate did not retain same-window charges: %#v", got)
+	}
+	booked, _ := runtime.Admit(1, now)
+	budget.Exhausted = true
+	runtime.PublishUpstreamBudgets(map[UpstreamSource]UpstreamBudget{source: budget})
+	runtime.Complete(booked, 20)
+	if got := runtime.Snapshot(1, now); got.Allowed || got.Rules[0].UsedNanoUSD != 120 || got.Rules[0].RemainingNanoUSD != 0 || got.Rules[0].UpstreamView.Status != "upstream_exhausted" {
+		t.Fatalf("upstream exhaustion must block without losing in-flight accounting: %#v", got)
 	}
 }
