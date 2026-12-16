@@ -66,7 +66,10 @@ const exactEstimate = computed(() =>
       ' ' +
       cycleAmount(estimate.value.total, 'exact') +
       ' · ' +
-      estimateUnit.value
+      estimateUnit.value +
+      (estimate.value.evidence
+        ? ' · ' + t('accountQuotas.approximateEvidence', { ...estimate.value.evidence })
+        : '')
     : undefined,
 )
 const amount = (value?: number) =>
@@ -84,7 +87,8 @@ const amount = (value?: number) =>
       <AppTooltip v-if="estimate" :label="exactEstimate" touchable>
         <span class="modern-account-quota-window-value" tabindex="0" :aria-label="exactEstimate">
           {{ t('accountQuotas.used') }} {{ estimate.estimated ? '≈' : ''
-          }}{{ cycleAmount(estimate.used) }} / {{ cycleAmount(estimate.total) }} {{ estimateUnit }}
+          }}{{ cycleAmount(estimate.used) }} / {{ estimate.estimated ? '≈' : ''
+          }}{{ cycleAmount(estimate.total) }} {{ estimateUnit }}
           <template v-if="percent !== undefined">
             · {{ n(percent, { maximumFractionDigits: 1 }) }}%
           </template>

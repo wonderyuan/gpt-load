@@ -60,6 +60,8 @@ export const zhCN = {
   partialPage: '部分数据 / partial',
   pageSummary: '第 {page} / {pages} 页 · 本页 {count} / 共 {total} 条',
   noPercentage: '无可用剩余比例',
+  approximateEvidence:
+    '仅按已核对计价估算：{paid_samples} 条有金额，{no_charge} 次无消耗，{uncertain} 次不确定',
   limit: '限额',
   totalBudget: '总预算',
   totalQuota: '总额度',
@@ -193,6 +195,8 @@ export const enUS: typeof zhCN = {
   partialPage: 'Partial data',
   pageSummary: 'Page {page} / {pages} · {count} shown / {total} total',
   noPercentage: 'Remaining percentage unavailable',
+  approximateEvidence:
+    'Matched costs only: {paid_samples} priced, {no_charge} no-charge, {uncertain} uncertain',
   limit: 'Limit',
   totalBudget: 'Total budget',
   totalQuota: 'Total quota',
@@ -330,6 +334,8 @@ export const jaJP: typeof zhCN = {
   partialPage: '一部データ / partial',
   pageSummary: '{page} / {pages} ページ・表示 {count} / 全 {total} 件',
   noPercentage: '残量割合は利用できません',
+  approximateEvidence:
+    '照合済みの費用のみ：課金 {paid_samples} 件、消費なし {no_charge} 件、不明 {uncertain} 件',
   limit: '上限',
   totalBudget: '合計予算',
   totalQuota: '合計クォータ',

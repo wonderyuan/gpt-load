@@ -32,6 +32,13 @@ export interface UpstreamStatus {
   observed_at_ms?: number
   updated_at_ms?: number
   estimated: boolean
+  evidence?: UpstreamEvidence
+}
+export interface UpstreamEvidence {
+  basis: string
+  paid_samples: number
+  no_charge: number
+  uncertain: number
 }
 export interface CostWindow extends Omit<CostRule, 'upstream'> {
   upstream?: UpstreamStatus
@@ -113,6 +120,16 @@ export function readUpstreamStatus(value: unknown): UpstreamStatus {
     ...(row.observed_at_ms === undefined ? {} : { observed_at_ms: integer(row.observed_at_ms) }),
     ...(row.updated_at_ms === undefined ? {} : { updated_at_ms: integer(row.updated_at_ms) }),
     estimated: boolean(row.estimated),
+    ...(row.evidence === undefined ? {} : { evidence: readUpstreamEvidence(row.evidence) }),
+  }
+}
+export function readUpstreamEvidence(value: unknown): UpstreamEvidence {
+  const row = record(value)
+  return {
+    basis: text(row.basis),
+    paid_samples: integer(row.paid_samples, 0),
+    no_charge: integer(row.no_charge, 0),
+    uncertain: integer(row.uncertain, 0),
   }
 }
 function readAllocation(value: unknown): UpstreamAllocation {

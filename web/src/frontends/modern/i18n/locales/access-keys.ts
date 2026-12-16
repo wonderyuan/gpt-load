@@ -69,6 +69,7 @@ export const zhCN = {
   upstreamHint:
     '同步账号额度时重算，后台每 10 分钟更新。缺少可信数据时暂用此 Key 保存的固定额度；0% 或上游已耗尽时不放行。',
   upstreamCurrent: '当前上游额度',
+  upstreamApproximate: '动态近似额度（仅按已核对计价估算）',
   upstreamFallback: '暂无可用的可信上游额度，暂用 Key 固定保底',
   upstreamExhausted: '上游本周期已耗尽',
   upstreamLastTrusted: '使用本周期上次可信额度',
@@ -246,6 +247,7 @@ export const enUS: typeof zhCN = {
   upstreamHint:
     'Recalculates on account sync and every 10 minutes. Uses the key’s fixed cap when trusted data is unavailable. A 0% share or exhausted upstream window blocks requests.',
   upstreamCurrent: 'Current upstream budget',
+  upstreamApproximate: 'Approximate dynamic budget (matched costs only)',
   upstreamFallback: 'No usable trusted upstream budget; using the key’s fixed fallback cap',
   upstreamExhausted: 'Upstream quota is exhausted for this window',
   upstreamLastTrusted: 'Using last trusted budget for this window',
@@ -426,6 +428,7 @@ export const jaJP: typeof zhCN = {
   upstreamHint:
     'アカウント同期時と 10 分ごとに更新します。信頼できるデータがなければキーの固定上限を使用します。割当が 0% または上流が上限に達した場合は停止します。',
   upstreamCurrent: '現在の上流割当',
+  upstreamApproximate: '動的な概算枠（照合済みの費用のみ）',
   upstreamFallback: '利用できる上流割当がないため、キーの固定上限を暫定使用中',
   upstreamExhausted: '今期の上流クォータは使い切りました',
   upstreamLastTrusted: 'この期間の直近の確認済み割当を使用',

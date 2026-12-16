@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"gpt-load/internal/accessquota"
 	"gpt-load/internal/channel"
 	"gpt-load/internal/platform/config"
 	"gpt-load/internal/pricing"
@@ -18,19 +19,24 @@ import (
 
 // ForkAccountCycleEstimate describes upstream amounts in Unit, not Key budgets.
 type ForkAccountCycleEstimate struct {
-	WindowID      string `json:"window_id"`
-	SourceID      string `json:"source_id,omitempty"`
-	WindowSeconds int64  `json:"window_seconds"`
-	ResetAtMS     int64  `json:"reset_at_ms"`
-	Unit          string `json:"unit"`
-	Total         string `json:"total"`
-	Used          string `json:"used"`
-	Remaining     string `json:"remaining"`
-	Method        string `json:"method"`
-	Estimated     bool   `json:"estimated"`
-	Complete      bool   `json:"complete"`
-	sampleCount   int64
+	WindowID      string                             `json:"window_id"`
+	SourceID      string                             `json:"source_id,omitempty"`
+	WindowSeconds int64                              `json:"window_seconds"`
+	ResetAtMS     int64                              `json:"reset_at_ms"`
+	Unit          string                             `json:"unit"`
+	Total         string                             `json:"total"`
+	Used          string                             `json:"used"`
+	Remaining     string                             `json:"remaining"`
+	Method        string                             `json:"method"`
+	Estimated     bool                               `json:"estimated"`
+	Complete      bool                               `json:"complete"`
+	Evidence      accessquota.UpstreamBudgetEvidence `json:"evidence,omitzero"`
+	blockedReason string
 }
+
+const upstreamQuotaMinPaidSamples = 10
+
+const upstreamQuotaObservedCostBasis = "matched_unadjusted_usd_divided_by_utilization"
 
 func (s *Service) forkAccountCycleEstimates(
 	ctx context.Context,
@@ -39,11 +45,11 @@ func (s *Service) forkAccountCycleEstimates(
 	observation *CredentialObservationResponse,
 	nowMS int64,
 ) []ForkAccountCycleEstimate {
-	return s.forkAccountCycleEstimatesWithLedger(ctx, group, credentialID, observation, nowMS, false)
+	return s.forkAccountCycleEstimatesWithLedger(ctx, group, credentialID, observation, nowMS, 0, false)
 }
 
 func (s *Service) forkAccountCycleEstimatesWithLedger(ctx context.Context, group models.Group, credentialID uint,
-	observation *CredentialObservationResponse, nowMS int64, requireUnadjustedUSD bool,
+	observation *CredentialObservationResponse, nowMS, anchorStartMS int64, requireUnadjustedUSD bool,
 ) []ForkAccountCycleEstimate {
 	result := []ForkAccountCycleEstimate{}
 	if s == nil || credentialID == 0 || observation == nil || observation.Snapshot == nil ||
@@ -64,6 +70,7 @@ func (s *Service) forkAccountCycleEstimatesWithLedger(ctx context.Context, group
 		if !ok {
 			continue
 		}
+		fromMS = max(fromMS, anchorStartMS)
 		estimate := ForkAccountCycleEstimate{
 			WindowID: window.ID, SourceID: window.SourceID,
 			WindowSeconds: *window.WindowSeconds, ResetAtMS: *window.ResetAtMS, Complete: true,
@@ -104,8 +111,18 @@ func (s *Service) forkAccountCycleEstimatesWithLedger(ctx context.Context, group
 			continue
 		}
 		// A credential-wide query cannot price a model/surface/add-on source.
-		if ratio.Sign() == 0 || s.credentialWindowUsage == nil || toMS <= fromMS ||
+		if s.credentialWindowUsage == nil || toMS <= fromMS ||
 			window.SourceID != "" && window.SourceID != group.ChannelID {
+			continue
+		}
+		if requireUnadjustedUSD && ratio.Cmp(big.NewRat(1, 20)) < 0 {
+			estimate.blockedReason = "low_utilization"
+			estimate.Evidence = accessquota.UpstreamBudgetEvidence{Basis: upstreamQuotaObservedCostBasis, WindowFromMS: fromMS, WindowToMS: toMS,
+				UsedRatio: strconv.FormatFloat(*window.Utilization, 'f', -1, 64), PricedUSD: "0"}
+			result = append(result, estimate)
+			continue
+		}
+		if ratio.Sign() == 0 {
 			continue
 		}
 		query := requestlog.CredentialWindowUsageQuery{
@@ -118,6 +135,41 @@ func (s *Service) forkAccountCycleEstimatesWithLedger(ctx context.Context, group
 			queries[query] = cached
 		}
 		usage := cached.usage
+		if requireUnadjustedUSD && cached.err == nil {
+			sample := usage.PricingSample
+			estimate.Evidence = accessquota.UpstreamBudgetEvidence{
+				Basis: upstreamQuotaObservedCostBasis, WindowFromMS: fromMS, WindowToMS: toMS,
+				UsedRatio: strconv.FormatFloat(*window.Utilization, 'f', -1, 64), PricedUSD: pricing.FormatUSD(pricing.NanoUSD(sample.NanoUSD)),
+				PaidSamples: sample.PaidSamples, NoCharge: sample.NoCharge, Uncertain: sample.Uncertain,
+				Incompatible: sample.Incompatible, Auxiliary: sample.Auxiliary,
+			}
+			estimate.blockedReason = sample.BlockedReason
+			switch {
+			case estimate.blockedReason != "":
+			case !usage.DataComplete:
+				estimate.blockedReason = "usage_window_truncated"
+			case sample.PaidSamples < upstreamQuotaMinPaidSamples || sample.NanoUSD <= 0:
+				estimate.blockedReason = "small_sample"
+			}
+			if estimate.blockedReason != "" {
+				result = append(result, estimate)
+				continue
+			}
+			// Divide only the matched cost. External use and unobserved charges are not
+			// extrapolated into the numerator; the estimate is not a provider guarantee.
+			total := new(big.Int).Quo(new(big.Int).Mul(big.NewInt(sample.NanoUSD), ratio.Denom()), ratio.Num())
+			if !total.IsInt64() {
+				estimate.blockedReason = "invalid_estimate"
+				result = append(result, estimate)
+				continue
+			}
+			estimate.Unit, estimate.Method, estimate.Estimated = "usd", "observed_ratio", true
+			estimate.Complete = false
+			estimate.Total, estimate.Used = pricing.FormatUSD(pricing.NanoUSD(total.Int64())), estimate.Evidence.PricedUSD
+			estimate.Remaining = pricing.FormatUSD(pricing.NanoUSD(total.Int64() - sample.NanoUSD))
+			result = append(result, estimate)
+			continue
+		}
 		if cached.err != nil || !usage.DataComplete || usage.RequestCount <= 0 || usage.EstimatedCostNanoUSD <= 0 {
 			continue
 		}
@@ -131,7 +183,6 @@ func (s *Service) forkAccountCycleEstimatesWithLedger(ctx context.Context, group
 		// Partial observed costs remain explicitly approximate, never official totals.
 		estimate.Complete = usage.UsageMissingCount == 0 && usage.PartialCount == 0 &&
 			usage.UnpricedRequestCount == 0 && usage.PricingPartialCount == 0
-		estimate.sampleCount = usage.RequestCount
 		estimate.Total, estimate.Used, estimate.Remaining = pricing.FormatUSD(total), pricing.FormatUSD(used), pricing.FormatUSD(total-used)
 		result = append(result, estimate)
 	}

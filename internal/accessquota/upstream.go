@@ -44,6 +44,20 @@ type UpstreamBudget struct {
 	TotalNanoUSD       int64
 	Estimated          bool
 	Status             string
+	Evidence           UpstreamBudgetEvidence `json:",omitempty,omitzero"`
+}
+
+type UpstreamBudgetEvidence struct {
+	Basis        string `json:"basis"`
+	WindowFromMS int64  `json:"window_from_ms"`
+	WindowToMS   int64  `json:"window_to_ms"`
+	UsedRatio    string `json:"used_ratio"`
+	PricedUSD    string `json:"priced_usd"`
+	PaidSamples  int64  `json:"paid_samples"`
+	NoCharge     int64  `json:"no_charge"`
+	Uncertain    int64  `json:"uncertain"`
+	Incompatible int64  `json:"incompatible"`
+	Auxiliary    bool   `json:"auxiliary_usage"`
 }
 
 type UpstreamView struct {
@@ -51,6 +65,7 @@ type UpstreamView struct {
 	ObservedAtMS int64
 	UpdatedAtMS  int64
 	Estimated    bool
+	Evidence     UpstreamBudgetEvidence
 }
 
 func (runtime *Runtime) PublishUpstreamBudgets(budgets map[UpstreamSource]UpstreamBudget) {
@@ -115,7 +130,7 @@ func shareAmount(total, share int64) int64 {
 func upstreamRuleView(rule *runtimeRule, nowMS int64, budgets map[UpstreamSource]UpstreamBudget) RuleView {
 	allocation := rule.definition.Upstream
 	budget := budgets[allocation.Source]
-	info := &UpstreamView{Status: budget.Status, ObservedAtMS: budget.ObservedAtMS, UpdatedAtMS: budget.UpdatedAtMS, Estimated: budget.Estimated}
+	info := &UpstreamView{Status: budget.Status, ObservedAtMS: budget.ObservedAtMS, UpdatedAtMS: budget.UpdatedAtMS, Estimated: budget.Estimated, Evidence: budget.Evidence}
 	view := RuleView{Rule: rule.definition, Status: RuleStatusExhausted, UpstreamView: info, WindowGeneration: rule.windowGeneration}
 	view.UsedNanoUSD = rule.usedNanoUSD
 	if allocation.SharePPM == 0 {
@@ -146,7 +161,7 @@ func upstreamRuleView(rule *runtimeRule, nowMS int64, budgets map[UpstreamSource
 		reason := info.Status
 		if !aligned && budget.StartedAtMS <= nowMS && nowMS < budget.EndsAtMS {
 			reason = "waiting_for_aligned_window"
-		} else if reason == "" || reason == "current" || reason == "upstream_exhausted" || reason == "last_trusted" {
+		} else if reason == "" || reason == "current" || reason == "approximate" || reason == "upstream_exhausted" || reason == "last_trusted" {
 			reason = "awaiting_window"
 		}
 		info.Status = "fallback:" + reason

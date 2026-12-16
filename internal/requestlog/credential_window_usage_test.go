@@ -8,6 +8,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"gpt-load/internal/execution"
 	"gpt-load/internal/pricing"
 	"gpt-load/internal/storage/models"
 	"gpt-load/internal/telemetry"
@@ -31,10 +32,11 @@ func TestQueryCredentialWindowUsageRequiresUnadjustedUSD(t *testing.T) {
 		id := fmt.Sprintf("00000000-0000-4000-8000-000000000%03d", index)
 		row := requestLogWindowRow(id, 31, now.Add(-30*time.Minute), 100)
 		row.EstimatedCostNanoUSD = 200
+		row.AttemptCount = 1
 		createRequestLogQueryRow(t, db, row)
 		attempt := models.RequestLogAttempt{RequestID: id, Sequence: 1, CompletedAtMS: row.CompletedAtMS - 25,
 			GroupID: row.GroupID, ChannelID: row.ChannelID, CredentialID: row.CredentialID,
-			FailureCategory: "ok", Action: "terminate", PricingReceipt: encode(pricing.DefaultPriceMultiplier)}
+			DispatchState: string(execution.DispatchMaybeSent), FailureCategory: "ok", Action: "terminate", PricingReceipt: encode(pricing.DefaultPriceMultiplier)}
 		if err := db.Create(&attempt).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -42,7 +44,7 @@ func TestQueryCredentialWindowUsageRequiresUnadjustedUSD(t *testing.T) {
 	query := CredentialWindowUsageQuery{CredentialID: 31, FromMS: now.Add(-time.Hour).UnixMilli(),
 		ToMS: now.UnixMilli(), Source: CredentialWindowUsageSourceRequestLogs, RequireUnadjustedUSD: true}
 	first, err := service.QueryCredentialWindowUsage(t.Context(), query)
-	if err != nil || !first.DataComplete || first.EstimatedCostNanoUSD != 2_000 {
+	if err != nil || !first.DataComplete || first.PricingSample.NanoUSD != 2_000 || first.PricingSample.PaidSamples != 10 || first.PricingSample.Uncertain != 0 {
 		t.Fatalf("compatible receipts: %#v, %v", first, err)
 	}
 	if err := db.Model(&models.RequestLogAttempt{}).Where("request_id = ?", "00000000-0000-4000-8000-000000000000").
@@ -50,21 +52,108 @@ func TestQueryCredentialWindowUsageRequiresUnadjustedUSD(t *testing.T) {
 		t.Fatal(err)
 	}
 	changed, err := service.QueryCredentialWindowUsage(t.Context(), query)
-	if err != nil || changed.DataComplete {
+	if err != nil || changed.PricingSample.BlockedReason != "incompatible_pricing" || changed.PricingSample.NanoUSD != 1_800 {
 		t.Fatalf("adjusted receipt must reject the window: %#v, %v", changed, err)
 	}
-	if err := db.Model(&models.RequestLog{}).Where("id = ?", "00000000-0000-4000-8000-000000000000").
+	if err := db.Model(&models.RequestLog{}).Where("id = ?", "00000000-0000-4000-8000-000000000001").
 		Update("usage_state", string(usage.StatePartial)).Error; err != nil {
 		t.Fatal(err)
 	}
 	incomplete, err := service.QueryCredentialWindowUsage(t.Context(), query)
-	if err != nil || incomplete.DataComplete || incomplete.PartialCount != 1 {
-		t.Fatalf("partial usage must remain visible and reject the window: %#v, %v", incomplete, err)
+	if err != nil || incomplete.PartialCount != 1 || incomplete.PricingSample.Uncertain != 2 || incomplete.PricingSample.NanoUSD != 1_800 {
+		t.Fatalf("partial usage must remain visible without discarding its validated charge: %#v, %v", incomplete, err)
 	}
 	query.RequireUnadjustedUSD = false
 	unchanged, err := service.QueryCredentialWindowUsage(t.Context(), query)
 	if err != nil || !unchanged.DataComplete || unchanged.EstimatedCostNanoUSD != first.EstimatedCostNanoUSD {
 		t.Fatalf("ordinary aggregate changed: %#v, %v", unchanged, err)
+	}
+}
+
+func TestCredentialWindowPricingSampleSeparatesChargesFromUncertainAttempts(t *testing.T) {
+	db := openRequestLogQueryDB(t)
+	service := newRequestLogTestService(db)
+	now := time.Date(2026, time.August, 14, 12, 30, 0, 0, time.UTC)
+	service.now = func() time.Time { return now }
+	const credential = 31
+	receipt, err := json.Marshal(pricing.Receipt{SchemaVersion: 5, Currency: "USD", TotalNanoUSD: 100,
+		PriceMultipliers: &pricing.PriceMultipliers{Group: pricing.DefaultPriceMultiplier, AccessKey: pricing.DefaultPriceMultiplier}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const standardCalls, localRejections = 8182, 2109
+	logs := make([]models.RequestLog, 0, standardCalls+localRejections+10)
+	attempts := make([]models.RequestLogAttempt, 0, cap(logs))
+	add := func(status string, statusCode int, dispatch, code string, charged, billableUsage bool) {
+		id := fmt.Sprintf("00000000-0000-4000-8000-%012d", len(logs)+1)
+		row := requestLogWindowRow(id, credential, now.Add(-time.Hour), 100)
+		row.AttemptCount, row.Status, row.StatusCode = 1, status, statusCode
+		attempt := models.RequestLogAttempt{RequestID: id, Sequence: 1, CompletedAtMS: row.CompletedAtMS - 1,
+			GroupID: row.GroupID, ChannelID: row.ChannelID, CredentialID: row.CredentialID, DispatchState: dispatch,
+			StatusCode: statusCode, ResponseStarted: dispatch == string(execution.DispatchMaybeSent),
+			FailureCategory: "ok", FailureOrigin: "upstream", Action: "terminate", ErrorCode: code}
+		if charged {
+			row.EstimatedCostNanoUSD = 100
+			attempt.PricingReceipt = models.JSON(receipt)
+			if status != "success" {
+				row.UsageState, row.PricingCompleteness = string(usage.StatePartial), string(pricing.CompletenessPartial)
+			}
+		} else {
+			row.UsageState, row.CostState, row.PricingCompleteness = "not_applicable", "not_applicable", "not_applicable"
+			if billableUsage {
+				row.UsageState, row.CostState, row.PricingCompleteness = "missing", "unpriced", "unavailable"
+			}
+		}
+		logs = append(logs, row)
+		attempts = append(attempts, attempt)
+	}
+	for range standardCalls {
+		add("success", 200, "maybe_sent", "", true, true)
+	}
+	for range localRejections {
+		add("error", 400, "not_sent", "upstream_protocol_error", false, false)
+	}
+	add("error", 400, "maybe_sent", "invalid_parameter", false, false)
+	add("error", 400, "maybe_sent", "upstream_error", false, false)
+	add("error", 400, "maybe_sent", "invalid_parameter", true, true)
+	add("canceled", 200, "maybe_sent", "client_canceled", false, true)
+	add("incomplete", 200, "maybe_sent", "upstream_stream_terminated", false, true)
+	add("canceled", 200, "maybe_sent", "client_canceled", true, true)
+	logs[len(logs)-1].CredentialID = credential + 1
+	attempts[len(attempts)-1].PricingReceipt = nil
+	for _, create := range []any{logs, attempts} {
+		if err := db.CreateInBatches(create, 100).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := CredentialWindowUsageQuery{CredentialID: credential, FromMS: now.Add(-2 * time.Hour).UnixMilli(),
+		ToMS: now.UnixMilli(), Source: CredentialWindowUsageSourceRequestLogs, RequireUnadjustedUSD: true}
+	got, err := service.QueryCredentialWindowUsage(t.Context(), query)
+	want := CredentialWindowPricingSample{NanoUSD: (standardCalls + 1) * 100, PaidSamples: standardCalls + 1,
+		NoCharge: localRejections + 1, Uncertain: 5}
+	if err != nil || got.PricingSample != want {
+		t.Fatalf("sample = %+v, err = %v; want %+v", got.PricingSample, err, want)
+	}
+	var bucketStats struct{ Bucket int64 }
+	if err := db.Model(&models.RequestLog{}).Select("MAX(completed_at_ms) - MAX(completed_at_ms) % 3600000 AS bucket").Find(&bucketStats).Error; err != nil {
+		t.Fatal(err)
+	}
+	stat := models.UsageStat{CredentialID: credential, GroupID: logs[0].GroupID, Model: logs[0].UpstreamModel, BucketStartMS: bucketStats.Bucket,
+		RequestCount: int64(len(logs)), SuccessCount: standardCalls, FailureCount: int64(len(logs)) - standardCalls,
+		EstimatedCostNanoUSD: want.NanoUSD}
+	if err := db.Create(&stat).Error; err != nil {
+		t.Fatal(err)
+	}
+	hourly := query
+	hourly.Source = CredentialWindowUsageSourceHourlyStats
+	got, err = service.QueryCredentialWindowUsage(t.Context(), hourly)
+	if err != nil || got.PricingSample.BlockedReason != "usage_window_truncated" {
+		t.Fatalf("hourly and raw coverage mismatch = %+v, err = %v", got.PricingSample, err)
+	}
+	query.FromMS = now.Add(-365 * 24 * time.Hour).UnixMilli()
+	got, err = service.QueryCredentialWindowUsage(t.Context(), query)
+	if err != nil || got.PricingSample.BlockedReason != "usage_window_truncated" {
+		t.Fatalf("truncated sample = %+v, err = %v", got.PricingSample, err)
 	}
 }
 

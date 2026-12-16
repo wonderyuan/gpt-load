@@ -4,6 +4,7 @@ import { credentialStates, type CredentialRow } from './group-detail'
 import { readObservation, type ResetCreditKind } from './credential-observation'
 import { boolean, integer, list, oneOf, record, text } from './response'
 import { maskedAccountLabel } from '../features/account-quotas/data'
+import { readUpstreamEvidence, type UpstreamEvidence } from './access-keys'
 
 export const accountQuotasKey = ['modern', 'fork-account-quotas'] as const
 export const accountQuotasPageSize = 100
@@ -60,6 +61,7 @@ export interface AccountCycleEstimate {
   remaining: string
   method: 'provider' | 'fixed_plan' | 'observed_ratio'
   estimated: boolean
+  evidence?: UpstreamEvidence
 }
 function readCycleEstimate(value: unknown): AccountCycleEstimate {
   const raw = record(value)
@@ -83,6 +85,7 @@ function readCycleEstimate(value: unknown): AccountCycleEstimate {
     remaining: decimal(raw.remaining),
     method: oneOf(raw.method, ['provider', 'fixed_plan', 'observed_ratio']),
     estimated: boolean(raw.estimated),
+    ...(raw.evidence === undefined ? {} : { evidence: readUpstreamEvidence(raw.evidence) }),
   }
 }
 export const autoResetCreditStates = [

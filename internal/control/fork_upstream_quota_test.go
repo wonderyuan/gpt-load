@@ -16,6 +16,7 @@ import (
 	"gpt-load/internal/accessquota"
 	"gpt-load/internal/channel"
 	"gpt-load/internal/platform/config"
+	"gpt-load/internal/requestlog"
 	"gpt-load/internal/state"
 	"gpt-load/internal/storage/models"
 	subscriptionruntime "gpt-load/internal/subscription/runtime"
@@ -50,6 +51,45 @@ func upstreamQuotaCreateRequest(name string, groupID, credentialID uint, share i
 	}
 }
 
+func TestUpstreamQuotaApproximationRequiresUsableRatioAndPaidSamples(t *testing.T) {
+	for _, test := range []struct {
+		name, status string
+		ratio        float64
+		paid         int64
+	}{
+		{"too little utilization", "fallback:low_utilization", .049, 8183},
+		{"no utilization", "fallback:low_utilization", 0, 8183},
+		{"no paid samples", "fallback:small_sample", .50, 0},
+		{"invalid utilization", "fallback:invalid_utilization", 1.01, 8183},
+		{"enough partial evidence", "approximate", .50, 8183},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, groupID, credentialID := newSubscriptionCredentialFixture(t)
+			now := time.Unix(1_800_000_000, 0)
+			fixture.service.now = func() time.Time { return now }
+			seedUpstreamQuotaObservation(t, fixture, credentialID, now, now.Add(time.Hour), test.ratio)
+			created, err := fixture.service.CreateAccessKey(t.Context(), upstreamQuotaCreateRequest("dynamic", groupID, credentialID, 480_000))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := &forkCycleUsageReader{result: forkCycleUsage(501_000_000_000)}
+			reader.result.PartialCount = 22
+			reader.result.PricingSample = requestlog.CredentialWindowPricingSample{NanoUSD: 501_000_000_000, PaidSamples: test.paid, NoCharge: 2110, Uncertain: 111}
+			fixture.service.credentialWindowUsage = reader
+			if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			want := int64(12_000_000_000)
+			if test.status == "approximate" {
+				want = 480_960_000_000
+			}
+			if got := fixture.service.accessQuota.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != test.status || got.EffectiveLimitNanoUSD != want {
+				t.Fatalf("budget = %#v, status = %s; want %s / %d", got, got.UpstreamView.Status, test.status, want)
+			}
+		})
+	}
+}
+
 func TestUpstreamQuotaRefreshChangesEstimatesWithoutChangingRuleAndRestoresBudget(t *testing.T) {
 	fixture, groupID, credentialID := newSubscriptionCredentialFixture(t)
 	now := time.Unix(1_800_000_000, 0)
@@ -61,7 +101,7 @@ func TestUpstreamQuotaRefreshChangesEstimatesWithoutChangingRuleAndRestoresBudge
 		t.Fatal(err)
 	}
 	reader := &forkCycleUsageReader{result: forkCycleUsage(20_000_000_000)}
-	reader.result.RequestCount = 20
+	reader.result.PricingSample = requestlog.CredentialWindowPricingSample{NanoUSD: 20_000_000_000, PaidSamples: 8_183, NoCharge: 2_110, Uncertain: 111}
 	fixture.service.credentialWindowUsage = reader
 	quota := fixture.service.accessQuota
 	if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
@@ -85,7 +125,7 @@ func TestUpstreamQuotaRefreshChangesEstimatesWithoutChangingRuleAndRestoresBudge
 	}
 	now = now.Add(10 * time.Minute)
 	seedUpstreamQuotaObservation(t, fixture, credentialID, now.Add(-time.Minute), end, .60)
-	reader.result.EstimatedCostNanoUSD = 60_000_000_000
+	reader.result.PricingSample.NanoUSD = 60_000_000_000
 	if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +202,7 @@ func TestManualUpstreamQuotaRefreshPublishesBeforeAdminResponse(t *testing.T) {
 	}
 	runtime.Complete(ticket, 2_000_000_000)
 	reader := &forkCycleUsageReader{result: forkCycleUsage(20_000_000_000)}
-	reader.result.RequestCount = 20
+	reader.result.PricingSample = requestlog.CredentialWindowPricingSample{NanoUSD: 20_000_000_000, PaidSamples: 8_183, NoCharge: 2_110, Uncertain: 111}
 	fixture.service.credentialWindowUsage = reader
 	window := forkCycleWindow("provider-window", 18000, end.UnixMilli(), .20)
 	fail, partial, quotaObserved := false, false, true
@@ -189,19 +229,19 @@ func TestManualUpstreamQuotaRefreshPublishesBeforeAdminResponse(t *testing.T) {
 	}
 	now = now.Add(time.Minute)
 	sync(http.StatusOK, `"upstream_quota_refresh":"recalculated"`)
-	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "current" || got.EffectiveLimitNanoUSD != 90_000_000_000 || got.UsedNanoUSD != 2_000_000_000 {
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "approximate" || got.EffectiveLimitNanoUSD != 90_000_000_000 || got.UsedNanoUSD != 2_000_000_000 || got.UpstreamView.Evidence.PaidSamples != 8_183 {
 		t.Fatalf("manual sync didn't immediately publish or carry forward usage: %#v", got)
 	}
 	if budgets := runtime.UpstreamBudgets(); len(budgets) != 1 {
 		t.Fatalf("sync evaluated an unrelated binding: %d budgets", len(budgets))
 	}
-	if result := performHomeRequest(engine, "/api/fork/key-quotas", authTestKey); result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"limit_usd":"90"`) {
+	if result := performHomeRequest(engine, "/api/fork/key-quotas", authTestKey); result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"limit_usd":"90"`) || !strings.Contains(result.Body.String(), `"no_charge":2110`) {
 		t.Fatalf("Key quota overview not immediately updated: %d", result.Code)
 	}
 	window = forkCycleWindow("provider-window", 18000, end.Add(35*time.Second).UnixMilli(), .50)
 	now = now.Add(time.Minute)
 	sync(http.StatusOK, `"upstream_quota_refresh":"recalculated"`)
-	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "current" || got.EffectiveLimitNanoUSD != 36_000_000_000 ||
+	if got := runtime.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "approximate" || got.EffectiveLimitNanoUSD != 36_000_000_000 ||
 		got.UsedNanoUSD != 2_000_000_000 || got.WindowEndsAtMS == nil || *got.WindowEndsAtMS != end.UnixMilli() || got.WindowGeneration != ticket.Rules[0].WindowGeneration {
 		t.Fatalf("same-cycle reset jitter did not preserve the existing ledger anchor: %#v", got)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"time"
 
@@ -26,17 +27,18 @@ const (
 )
 
 type UpstreamQuotaStatus struct {
-	Status       string `json:"status"`
-	ObservedAtMS int64  `json:"observed_at_ms,omitempty"`
-	UpdatedAtMS  int64  `json:"updated_at_ms,omitempty"`
-	Estimated    bool   `json:"estimated"`
+	Status       string                             `json:"status"`
+	ObservedAtMS int64                              `json:"observed_at_ms,omitempty"`
+	UpdatedAtMS  int64                              `json:"updated_at_ms,omitempty"`
+	Estimated    bool                               `json:"estimated"`
+	Evidence     accessquota.UpstreamBudgetEvidence `json:"evidence,omitzero"`
 }
 
 func upstreamQuotaStatus(view *accessquota.UpstreamView) *UpstreamQuotaStatus {
 	if view == nil {
 		return nil
 	}
-	return &UpstreamQuotaStatus{Status: view.Status, ObservedAtMS: view.ObservedAtMS, UpdatedAtMS: view.UpdatedAtMS, Estimated: view.Estimated}
+	return &UpstreamQuotaStatus{Status: view.Status, ObservedAtMS: view.ObservedAtMS, UpdatedAtMS: view.UpdatedAtMS, Estimated: view.Estimated, Evidence: view.Evidence}
 }
 
 type upstreamQuotaSample struct {
@@ -372,7 +374,7 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 	if providerExhausted {
 		current.Exhausted, current.Status = true, "upstream_exhausted"
 		if sameWindow && !old.Suspended {
-			current.TotalNanoUSD, current.Estimated = old.TotalNanoUSD, old.Estimated
+			current.TotalNanoUSD, current.Estimated, current.Evidence = old.TotalNanoUSD, old.Estimated, old.Evidence
 		}
 		return current, nil
 	}
@@ -395,23 +397,32 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 	if sample.window.Unit == "percent" && sample.window.Utilization == nil {
 		return insufficient("no_utilization"), nil
 	}
-	estimates := s.forkAccountCycleEstimatesWithLedger(ctx, *group, credential.ID, &sample.observation, nowMS, true)
-	if len(estimates) != 1 || !estimates[0].Complete {
+	if sample.window.Unit == "percent" {
+		if ratio := *sample.window.Utilization; math.IsNaN(ratio) || ratio < 0 || ratio > 1 {
+			return insufficient("invalid_utilization"), nil
+		}
+	}
+	estimates := s.forkAccountCycleEstimatesWithLedger(ctx, *group, credential.ID, &sample.observation, nowMS, current.StartedAtMS, true)
+	if len(estimates) != 1 {
 		return insufficient("incomplete_estimate"), nil
 	}
 	estimate := estimates[0]
+	current.Evidence = estimate.Evidence
+	if estimate.blockedReason != "" {
+		return insufficient(estimate.blockedReason), nil
+	}
 	if estimate.Unit != source.Unit {
 		old.Status, old.Suspended = "incompatible_unit", true
 		return old, nil
-	}
-	if estimate.Method == "observed_ratio" && (estimate.sampleCount < 10 || sample.window.Utilization == nil || *sample.window.Utilization < .05) {
-		return insufficient("small_sample"), nil
 	}
 	total, err := upstreamLedgerAmount(estimate)
 	if err != nil {
 		return insufficient("invalid_estimate"), nil
 	}
 	current.TotalNanoUSD, current.Estimated, current.Status = total, estimate.Estimated, "current"
+	if estimate.Method == "observed_ratio" {
+		current.Status = "approximate"
+	}
 	return current, nil
 }
 

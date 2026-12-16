@@ -12,6 +12,7 @@ import (
 	"gpt-load/internal/channel"
 	app_errors "gpt-load/internal/platform/errors"
 	"gpt-load/internal/platform/response"
+	"gpt-load/internal/pricing"
 	"gpt-load/internal/state"
 	"gpt-load/internal/storage/models"
 )
@@ -173,6 +174,12 @@ func (s *Service) readForkAccountQuotas(ctx context.Context, query forkAccountQu
 	}
 	byCredential := make(map[uint]models.CredentialObservation, len(observations))
 	pools := make(map[uint][]UpstreamQuotaPool)
+	budgets := make(map[uint][]upstreamQuotaCacheEntry)
+	if s.accessQuota != nil {
+		for source, budget := range s.accessQuota.UpstreamBudgets() {
+			budgets[source.CredentialID] = append(budgets[source.CredentialID], upstreamQuotaCacheEntry{Source: source, Budget: budget})
+		}
+	}
 	for source, assigned := range upstreamQuotaSources(s.manager.Current()) {
 		pools[source.CredentialID] = append(pools[source.CredentialID], UpstreamQuotaPool{WindowID: source.WindowID,
 			SourceID: source.SourceID, Unit: source.Unit, WindowSeconds: source.PeriodSeconds,
@@ -234,11 +241,36 @@ func (s *Service) readForkAccountQuotas(ctx context.Context, query forkAccountQu
 		result.Items = append(result.Items, ForkAccountQuotaItem{
 			GroupID: group.ID, GroupName: group.Name, ChannelID: group.ChannelID,
 			ChannelName: descriptor.Name, QuotaSupported: supported, ResetSupported: resetSupported, ResetTypes: resetTypes, Credential: item,
-			CycleEstimates: s.forkAccountCycleEstimates(ctx, group, row.ID, item.Observation, observedAtMS), AutoResetCredit: autoReset,
+			CycleEstimates: forkAccountCycleBudgetEstimates(s.forkAccountCycleEstimates(ctx, group, row.ID, item.Observation, observedAtMS), budgets[row.ID], observedAtMS), AutoResetCredit: autoReset,
 			UpstreamQuotaPools: pools[row.ID],
 		})
 	}
 	return result, nil
+}
+
+func forkAccountCycleBudgetEstimates(estimates []ForkAccountCycleEstimate, budgets []upstreamQuotaCacheEntry, nowMS int64) []ForkAccountCycleEstimate {
+	for index, estimate := range estimates {
+		if estimate.Method != "observed_ratio" {
+			continue
+		}
+		for _, entry := range budgets {
+			source, budget := entry.Source, entry.Budget
+			if source.WindowID != estimate.WindowID || source.SourceID != estimate.SourceID || source.Unit != estimate.Unit || source.PeriodSeconds != estimate.WindowSeconds ||
+				budget.Status != "approximate" || budget.TotalNanoUSD <= 0 || nowMS >= budget.EndsAtMS || nowMS-budget.ObservedAtMS > upstreamQuotaFreshness.Milliseconds() || !quotaResetSameAnchor(budget.EndsAtMS, estimate.ResetAtMS) {
+				continue
+			}
+			used, err := pricing.ParseUSD(budget.Evidence.PricedUSD)
+			if err != nil || int64(used) > budget.TotalNanoUSD {
+				continue
+			}
+			estimate.Used, estimate.Total = budget.Evidence.PricedUSD, pricing.FormatUSD(pricing.NanoUSD(budget.TotalNanoUSD))
+			estimate.Remaining = pricing.FormatUSD(pricing.NanoUSD(budget.TotalNanoUSD) - used)
+			estimate.Complete, estimate.Evidence = false, budget.Evidence
+			estimates[index] = estimate
+			break
+		}
+	}
+	return estimates
 }
 
 // Detach every pointer on the path we redact. This projection must not mutate

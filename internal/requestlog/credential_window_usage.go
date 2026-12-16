@@ -2,7 +2,6 @@ package requestlog
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 
@@ -10,7 +9,6 @@ import (
 
 	"gpt-load/internal/execution"
 	"gpt-load/internal/platform/epochms"
-	"gpt-load/internal/pricing"
 	"gpt-load/internal/storage/dbtx"
 	"gpt-load/internal/storage/models"
 )
@@ -32,9 +30,10 @@ type CredentialWindowUsageQuery struct {
 
 type CredentialWindowUsage struct {
 	UsageAggregate
-	Source       CredentialWindowUsageSource
-	DataComplete bool
-	LastUsedAtMS *int64
+	Source        CredentialWindowUsageSource
+	DataComplete  bool
+	LastUsedAtMS  *int64
+	PricingSample CredentialWindowPricingSample
 }
 
 func (service *Service) QueryCredentialWindowUsage(
@@ -72,12 +71,8 @@ func (service *Service) QueryCredentialWindowUsage(
 		case CredentialWindowUsageSourceHourlyStats:
 			result, queryErr = service.queryCredentialHourlyUsage(connection, input)
 		}
-		if queryErr == nil && input.RequireUnadjustedUSD && result.DataComplete {
-			if result.RequestCount < 10 || result.UsageMissingCount != 0 || result.PartialCount != 0 || result.UnpricedRequestCount != 0 || result.PricingPartialCount != 0 {
-				result.DataComplete = false
-			} else {
-				result.DataComplete, queryErr = service.checkUnadjustedCredentialUsage(connection, input, result)
-			}
+		if queryErr == nil && input.RequireUnadjustedUSD {
+			result.PricingSample, queryErr = service.credentialWindowPricingSample(connection, input, result)
 		}
 		return queryErr
 	})
@@ -85,52 +80,6 @@ func (service *Service) QueryCredentialWindowUsage(
 		return CredentialWindowUsage{}, fmt.Errorf("query credential window usage: %w", err)
 	}
 	return result, nil
-}
-
-func (service *Service) checkUnadjustedCredentialUsage(db *gorm.DB, input CredentialWindowUsageQuery, usage CredentialWindowUsage) (bool, error) {
-	if !service.requestLogWindowRetained(input.FromMS) {
-		return false, nil
-	}
-	var ambiguous int64
-	if err := db.Model(&models.RequestLog{}).Where("decision_credential_id = ? AND completed_at_ms >= ? AND completed_at_ms < ?",
-		input.CredentialID, input.FromMS, input.ToMS).Count(&ambiguous).Error; err != nil || ambiguous != 0 {
-		return false, err
-	}
-	if err := db.Model(&models.RequestAuditUsage{}).Where("credential_id = ? AND completed_at_ms >= ? AND completed_at_ms < ?",
-		input.CredentialID, input.FromMS, input.ToMS).Count(&ambiguous).Error; err != nil || ambiguous != 0 {
-		return false, err
-	}
-	var calls []struct {
-		ID      string
-		Cost    int64
-		Receipt models.JSON
-	}
-	if err := db.Model(&models.RequestLog{}).
-		Select("request_logs.id, request_logs.estimated_cost_nano_usd AS cost, a.pricing_receipt AS receipt").
-		Joins("LEFT JOIN request_log_attempts a ON a.request_id = request_logs.id AND a.credential_id IN (request_logs.credential_id) AND a.group_id IN (request_logs.group_id) AND a.pricing_receipt IS NOT NULL").
-		Where("request_logs.credential_id = ? AND request_logs.completed_at_ms >= ? AND request_logs.completed_at_ms < ? AND request_logs.operation <> ?",
-			input.CredentialID, input.FromMS, input.ToMS, string(execution.OperationWebSearch)).
-		Where("request_logs.cost_state = ?", string(pricing.CostStatePriced)).
-		Limit(100_001).Find(&calls).Error; err != nil {
-		return false, err
-	}
-	if len(calls) > 100_000 || int64(len(calls)) < 10 || int64(len(calls)) > usage.RequestCount {
-		return false, nil
-	}
-	var cost int64
-	seen := make(map[string]struct{}, len(calls))
-	for _, call := range calls {
-		var receipt pricing.Receipt
-		if _, duplicate := seen[call.ID]; duplicate || json.Unmarshal(call.Receipt, &receipt) != nil || receipt.Currency != "USD" || receipt.CodingCredit != nil ||
-			receipt.PriceMultipliers == nil || receipt.PriceMultipliers.Group != pricing.DefaultPriceMultiplier ||
-			receipt.PriceMultipliers.AccessKey != pricing.DefaultPriceMultiplier || receipt.TotalNanoUSD != call.Cost ||
-			call.Cost < 0 || call.Cost > math.MaxInt64-cost {
-			return false, nil
-		}
-		seen[call.ID] = struct{}{}
-		cost += call.Cost
-	}
-	return cost == usage.EstimatedCostNanoUSD, nil
 }
 
 func (service *Service) queryCredentialRequestLogUsage(
