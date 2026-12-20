@@ -2,7 +2,9 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +13,13 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"gpt-load/internal/accessquota"
+	"gpt-load/internal/channel"
 	"gpt-load/internal/platform/config"
+	"gpt-load/internal/requestaudit"
+	"gpt-load/internal/storage/dbtx"
 	"gpt-load/internal/storage/models"
 )
 
@@ -244,6 +250,134 @@ func TestAccessKeyCostLimitRulesResetRejectsInvalidSelection(t *testing.T) {
 			t.Fatalf("POST reset %s = %d %s, want 400", body, response.Code, response.Body.String())
 		}
 	}
+}
+
+func TestAccessKeyCostLimitResetClearsUpstreamLocalUsage(t *testing.T) {
+	t.Parallel()
+	fixture, engine := newAccessKeyCostLimitHTTPFixture(t)
+	groupID, credentialID := newSubscriptionCredentialOnFixture(t, fixture)
+	auditConfig := requestaudit.Config{}
+	encodedAudit, err := json.Marshal(auditConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditCiphertext, err := fixture.encryption.Encrypt(string(encodedAudit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Create(&models.SystemSetting{Key: requestaudit.SettingKey, Value: auditCiphertext}).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0).UTC()
+	fixture.service.now = func() time.Time { return now }
+	seedUpstreamQuotaObservation(t, fixture, credentialID, now, now.Add(time.Hour), 0.10)
+	created, err := fixture.service.CreateAccessKey(
+		t.Context(),
+		upstreamQuotaCreateRequest("dynamic", groupID, credentialID, 900_000),
+	)
+	if err != nil {
+		t.Fatalf("CreateAccessKey() error = %v", err)
+	}
+	var rule models.AccessKeyCostLimitRule
+	if err := fixture.db.Where("access_key_id = ?", created.ID).Take(&rule).Error; err != nil {
+		t.Fatal(err)
+	}
+	var allocation accessquota.UpstreamAllocation
+	if err := json.Unmarshal([]byte(*rule.UpstreamAllocation), &allocation); err != nil {
+		t.Fatal(err)
+	}
+	fixture.accessQuota.PublishUpstreamBudgets(map[accessquota.UpstreamSource]accessquota.UpstreamBudget{
+		allocation.Source: {
+			ObservationVersion: 1, StartedAtMS: now.UnixMilli(), EndsAtMS: now.Add(time.Hour).UnixMilli(),
+			ObservedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
+			TotalNanoUSD: 120_000_000_000, Status: "approximate", Estimated: true,
+		},
+	})
+	ticket, decision := fixture.accessQuota.Admit(created.ID, now)
+	if !decision.Allowed {
+		t.Fatalf("Admit() = %#v", decision)
+	}
+	fixture.accessQuota.Complete(ticket, 15_000_000_000)
+	if dirty := fixture.accessQuota.DirtySnapshots(-1); len(dirty) == 0 {
+		t.Fatal("complete did not mark quota checkpoint dirty")
+	} else {
+		if err := dbtx.Run(context.Background(), fixture.db, dbtx.Options{Mode: dbtx.Write, Operation: "test quota checkpoint"}, func(tx *gorm.DB) error {
+			for _, snapshot := range dirty {
+				result := tx.Model(&models.AccessKeyCostLimitState{}).
+					Where("rule_id = ? AND rule_revision = ? AND snapshot_version < ?", snapshot.RuleID, snapshot.RuleRevision, snapshot.SnapshotVersion).
+					Updates(map[string]any{
+						"used_nano_usd":        snapshot.UsedNanoUSD,
+						"window_started_at_ms": snapshot.WindowStartedAtMS,
+						"window_ends_at_ms":    snapshot.WindowEndsAtMS,
+						"window_generation":    snapshot.WindowGeneration,
+						"snapshot_version":     snapshot.SnapshotVersion,
+					})
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected == 0 {
+					return errors.New("test quota checkpoint was stale or missing")
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, snapshot := range dirty {
+			fixture.accessQuota.Ack(snapshot.AccessKeyID, snapshot.RuleID, snapshot.RuleRevision, snapshot.SnapshotVersion)
+		}
+	}
+
+	response := serveAccessKeyCostLimitRequest(
+		t,
+		engine,
+		http.MethodPost,
+		fmt.Sprintf("/api/access-keys/%d/cost-limits/reset", created.ID),
+		fmt.Sprintf(`{"rule_ids":[%d]}`, rule.ID),
+		"",
+	)
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST reset = %d %s, want 200", response.Code, response.Body.String())
+	}
+
+	windowEnd := now.Add(time.Duration(rule.PeriodSeconds) * time.Second)
+	view := fixture.accessQuota.Snapshot(created.ID, now.Add(time.Minute))
+	if len(view.Rules) != 1 || view.Rules[0].UsedNanoUSD != 0 || view.Rules[0].Status != accessquota.RuleStatusAvailable ||
+		view.Rules[0].WindowStartedAtMS == nil || *view.Rules[0].WindowStartedAtMS != now.UnixMilli() ||
+		view.Rules[0].WindowEndsAtMS == nil || *view.Rules[0].WindowEndsAtMS != windowEnd.UnixMilli() {
+		t.Fatalf("reset upstream runtime = %#v", view.Rules)
+	}
+	stored := loadAccessKeyCostLimitRules(t, fixture, created.ID)
+	if len(stored) != 1 || stored[0].RuleRevision != rule.RuleRevision+1 {
+		t.Fatalf("stored rules after reset = %#v", stored)
+	}
+	var state models.AccessKeyCostLimitState
+	if err := fixture.db.Where("rule_id = ?", rule.ID).Take(&state).Error; err != nil {
+		t.Fatal(err)
+	}
+	if state.RuleRevision != rule.RuleRevision+1 || state.UsedNanoUSD != 0 ||
+		state.WindowGeneration != 1 || state.SnapshotVersion != 1 {
+		t.Fatalf("reset upstream state = %#v", state)
+	}
+}
+
+func newSubscriptionCredentialOnFixture(t *testing.T, fixture serviceFixture) (uint, uint) {
+	t.Helper()
+	stage := mustImportSubscriptionStage(t, fixture, "cost-limit-account", "cost-limit@example.com")
+	group, err := fixture.service.CreateGroup(t.Context(), GroupCreateRequest{
+		Name: stringPointer("cost limit observation"), ChannelID: channel.Codex,
+		ConnectionType:      models.ConnectionTypeSubscription,
+		Models:              optionalGroupModels{Set: true, Values: []GroupModel{{ID: "gpt-5.2"}}},
+		StagedCredentialIDs: []string{stage.StageID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var credential models.Credential
+	if err := fixture.db.Where("group_id = ?", group.GroupID).Take(&credential).Error; err != nil {
+		t.Fatal(err)
+	}
+	return group.GroupID, credential.ID
 }
 
 func TestAccessKeyCostLimitRulesAreValidatedAndIdempotent(t *testing.T) {

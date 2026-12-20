@@ -226,7 +226,7 @@ func reconcileAccessKeyCostLimitRules(
 			return nil, app_errors.ParseDBError(err)
 		}
 		if semanticsChanged {
-			if err := resetAccessKeyCostLimitRuleState(
+			if _, err := resetAccessKeyCostLimitRuleState(
 				tx,
 				definition.ID,
 				currentRule.RuleRevision,
@@ -257,7 +257,7 @@ func (s *Service) ResetAccessKeyCostLimitRules(
 		}
 		seen[ruleID] = struct{}{}
 	}
-
+	dynamicRebases := make([]func() error, 0, len(ruleIDs))
 	_, err := s.writeConfig(ctx, func(tx *gorm.DB) error {
 		var accessKey models.AccessKey
 		if err := tx.Select("id").First(&accessKey, accessKeyID).Error; err != nil {
@@ -272,9 +272,6 @@ func (s *Service) ResetAccessKeyCostLimitRules(
 			return app_errors.ErrValidation
 		}
 		for _, rule := range rules {
-			if rule.UpstreamAllocation != nil {
-				return errUpstreamQuotaBinding
-			}
 			if rule.RuleRevision == ^uint64(0) {
 				return fmt.Errorf(
 					"advance access key cost limit rule %d revision: %w",
@@ -292,17 +289,57 @@ func (s *Service) ResetAccessKeyCostLimitRules(
 			if result.RowsAffected != 1 {
 				return fmt.Errorf("reset access key cost limit rule %d: %w", rule.ID, app_errors.ErrInternalServer)
 			}
-			if err := resetAccessKeyCostLimitRuleState(
+			currentState, err := resetAccessKeyCostLimitRuleState(
 				tx,
 				rule.ID,
 				rule.RuleRevision,
 				nextRevision,
-			); err != nil {
+			)
+			if err != nil {
+				return err
+			}
+			if rule.UpstreamAllocation != nil {
+				if currentState.WindowStartedAtMS != nil && currentState.WindowEndsAtMS != nil {
+					if err := tx.Model(&models.AccessKeyCostLimitState{}).
+						Where("rule_id = ? AND rule_revision = ?", rule.ID, nextRevision).
+						Update("window_generation", uint64(1)).Error; err != nil {
+						return app_errors.ParseDBError(err)
+					}
+					dynamicRule, err := stateloader.AccessQuotaRule(rule)
+					if err != nil {
+						return err
+					}
+					dynamicRule.Revision = nextRevision
+					install, installErr := s.accessQuota.PreparePeriodicRebase(
+						accessKeyID,
+						[]accessquota.Rule{dynamicRule},
+						[]accessquota.RestoredState{{
+							AccessKeyID:       accessKeyID,
+							RuleID:            rule.ID,
+							RuleRevision:      nextRevision,
+							UsedNanoUSD:       0,
+							WindowStartedAtMS: cloneCostLimitMilliseconds(currentState.WindowStartedAtMS),
+							WindowEndsAtMS:    cloneCostLimitMilliseconds(currentState.WindowEndsAtMS),
+							WindowGeneration:  1,
+							SnapshotVersion:   1,
+						}},
+					)
+					if installErr != nil {
+						return installErr
+					}
+					dynamicRebases = append(dynamicRebases, install)
+				}
+			}
+		}
+		return nil
+	}, func() error {
+		for _, install := range dynamicRebases {
+			if err := install(); err != nil {
 				return err
 			}
 		}
 		return nil
-	}, nil)
+	})
 	return err
 }
 
@@ -311,24 +348,29 @@ func resetAccessKeyCostLimitRuleState(
 	ruleID uint,
 	currentRevision uint64,
 	nextRevision uint64,
-) error {
+) (models.AccessKeyCostLimitState, error) {
+	var currentState models.AccessKeyCostLimitState
+	if err := tx.Where("rule_id = ?", ruleID).Take(&currentState).Error; err != nil {
+		return models.AccessKeyCostLimitState{}, err
+	}
+	updates := map[string]any{
+		"rule_revision":        nextRevision,
+		"used_nano_usd":        int64(0),
+		"window_started_at_ms": nil,
+		"window_ends_at_ms":    nil,
+		"window_generation":    uint64(0),
+		"snapshot_version":     uint64(1),
+	}
 	result := tx.Model(&models.AccessKeyCostLimitState{}).
 		Where("rule_id = ? AND rule_revision = ?", ruleID, currentRevision).
-		Updates(map[string]any{
-			"rule_revision":        nextRevision,
-			"used_nano_usd":        int64(0),
-			"window_started_at_ms": nil,
-			"window_ends_at_ms":    nil,
-			"window_generation":    uint64(0),
-			"snapshot_version":     uint64(1),
-		})
+		Updates(updates)
 	if result.Error != nil {
-		return app_errors.ParseDBError(result.Error)
+		return models.AccessKeyCostLimitState{}, app_errors.ParseDBError(result.Error)
 	}
 	if result.RowsAffected != 1 {
-		return fmt.Errorf("reset access key cost limit rule %d state: %w", ruleID, app_errors.ErrInternalServer)
+		return models.AccessKeyCostLimitState{}, fmt.Errorf("reset access key cost limit rule %d state: %w", ruleID, app_errors.ErrInternalServer)
 	}
-	return nil
+	return currentState, nil
 }
 
 func planAccessKeyCostLimitPeriodMoves(

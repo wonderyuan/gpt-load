@@ -25,7 +25,7 @@ const cache = useQueryClient()
 const messages = useMessages()
 const controller = new AbortController()
 const rules = props.row.cost_limit_rules.filter(
-  (rule): rule is CostRule & { id: number } => rule.id !== undefined && rule.upstream === undefined,
+  (rule): rule is CostRule & { id: number } => rule.id !== undefined,
 )
 const selected = ref(rules.map((rule) => rule.id))
 const pending = ref(false)
