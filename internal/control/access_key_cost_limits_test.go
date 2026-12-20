@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sort"
 	"testing"
 	"time"
@@ -19,8 +20,12 @@ import (
 	"gpt-load/internal/channel"
 	"gpt-load/internal/platform/config"
 	"gpt-load/internal/requestaudit"
+	"gpt-load/internal/state"
+	stateloader "gpt-load/internal/state/loader"
 	"gpt-load/internal/storage/dbtx"
 	"gpt-load/internal/storage/models"
+	subscriptionproviders "gpt-load/internal/subscription/providers"
+	subscriptionruntime "gpt-load/internal/subscription/runtime"
 )
 
 func TestAccessKeyCostLimitRulesCreateAndReconcileDesiredList(t *testing.T) {
@@ -214,6 +219,12 @@ func TestAccessKeyCostLimitRulesResetOnlySelectedRules(t *testing.T) {
 			t.Fatalf("reset state for rule %d = %#v", rule.ID, state)
 		}
 	}
+
+	persistAccessQuotaCheckpoints(t, fixture)
+	after := fixture.accessQuota.Snapshot(envelope.Data.ID, now.Add(time.Minute))
+	if got := restartAccessQuota(t, fixture).Snapshot(envelope.Data.ID, now.Add(time.Minute)); !reflect.DeepEqual(got, after) {
+		t.Fatalf("restart after reset = %#v, want %#v", got, after)
+	}
 }
 
 func TestAccessKeyCostLimitRulesResetRejectsInvalidSelection(t *testing.T) {
@@ -252,8 +263,109 @@ func TestAccessKeyCostLimitRulesResetRejectsInvalidSelection(t *testing.T) {
 	}
 }
 
+// An upstream-bound rule keeps its window across a reset, so the reset has to
+// leave a checkpoint startup accepts: Restore rejects a periodic rule without a
+// window once its generation is non-zero.
 func TestAccessKeyCostLimitResetClearsUpstreamLocalUsage(t *testing.T) {
 	t.Parallel()
+	key := newUpstreamBoundCostLimitKey(t)
+	ticket, decision := key.accessQuota.Admit(key.id, key.now)
+	if !decision.Allowed {
+		t.Fatalf("Admit() = %#v", decision)
+	}
+	key.accessQuota.Complete(ticket, 15_000_000_000)
+	persistAccessQuotaCheckpoints(t, key.serviceFixture)
+
+	response := serveAccessKeyCostLimitRequest(
+		t,
+		key.engine,
+		http.MethodPost,
+		fmt.Sprintf("/api/access-keys/%d/cost-limits/reset", key.id),
+		fmt.Sprintf(`{"rule_ids":[%d]}`, key.rule.ID),
+		"",
+	)
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST reset = %d %s, want 200", response.Code, response.Body.String())
+	}
+
+	windowEnd := key.now.Add(time.Duration(key.rule.PeriodSeconds) * time.Second)
+	view := key.accessQuota.Snapshot(key.id, key.now.Add(time.Minute))
+	if len(view.Rules) != 1 || view.Rules[0].UsedNanoUSD != 0 || view.Rules[0].Status != accessquota.RuleStatusAvailable ||
+		view.Rules[0].WindowStartedAtMS == nil || *view.Rules[0].WindowStartedAtMS != key.now.UnixMilli() ||
+		view.Rules[0].WindowEndsAtMS == nil || *view.Rules[0].WindowEndsAtMS != windowEnd.UnixMilli() {
+		t.Fatalf("reset upstream runtime = %#v", view.Rules)
+	}
+	stored := loadAccessKeyCostLimitRules(t, key.serviceFixture, key.id)
+	if len(stored) != 1 || stored[0].RuleRevision != key.rule.RuleRevision+1 {
+		t.Fatalf("stored rules after reset = %#v", stored)
+	}
+	var state models.AccessKeyCostLimitState
+	if err := key.db.Where("rule_id = ?", key.rule.ID).Take(&state).Error; err != nil {
+		t.Fatal(err)
+	}
+	if state.RuleRevision != key.rule.RuleRevision+1 || state.UsedNanoUSD != 0 ||
+		state.WindowGeneration != 1 || state.SnapshotVersion != 1 ||
+		state.WindowStartedAtMS == nil || *state.WindowStartedAtMS != key.now.UnixMilli() ||
+		state.WindowEndsAtMS == nil || *state.WindowEndsAtMS != windowEnd.UnixMilli() {
+		t.Fatalf("reset upstream state = %#v", state)
+	}
+
+	// No request has checkpointed since the reset, as with a restart right after
+	// the button is pressed.
+	restarted := restartAccessQuota(t, key.serviceFixture)
+	if got := restarted.Snapshot(key.id, key.now.Add(time.Minute)); !reflect.DeepEqual(got, view) {
+		t.Fatalf("restart after upstream reset = %#v, want %#v", got, view)
+	}
+}
+
+// An upstream-bound rule that has not opened a window yet resets like a fixed one.
+func TestAccessKeyCostLimitResetOfIdleUpstreamRuleRestartsInactive(t *testing.T) {
+	t.Parallel()
+	key := newUpstreamBoundCostLimitKey(t)
+
+	response := serveAccessKeyCostLimitRequest(
+		t,
+		key.engine,
+		http.MethodPost,
+		fmt.Sprintf("/api/access-keys/%d/cost-limits/reset", key.id),
+		fmt.Sprintf(`{"rule_ids":[%d]}`, key.rule.ID),
+		"",
+	)
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST reset = %d %s, want 200", response.Code, response.Body.String())
+	}
+	var state models.AccessKeyCostLimitState
+	if err := key.db.Where("rule_id = ?", key.rule.ID).Take(&state).Error; err != nil {
+		t.Fatal(err)
+	}
+	if state.RuleRevision != key.rule.RuleRevision+1 || state.UsedNanoUSD != 0 ||
+		state.WindowStartedAtMS != nil || state.WindowEndsAtMS != nil ||
+		state.WindowGeneration != 0 || state.SnapshotVersion != 1 {
+		t.Fatalf("idle upstream state = %#v", state)
+	}
+
+	restarted := restartAccessQuota(t, key.serviceFixture)
+	if _, decision := restarted.Admit(key.id, key.now); !decision.Allowed {
+		t.Fatalf("Admit() after restart = %#v", decision)
+	}
+	if got := restarted.Snapshot(key.id, key.now).Rules[0]; got.UsedNanoUSD != 0 ||
+		got.WindowGeneration != 1 || got.WindowStartedAtMS == nil {
+		t.Fatalf("window after restart = %#v", got)
+	}
+}
+
+type upstreamBoundCostLimitKey struct {
+	serviceFixture
+	engine *gin.Engine
+	id     uint
+	rule   models.AccessKeyCostLimitRule
+	now    time.Time
+}
+
+// newUpstreamBoundCostLimitKey creates a key whose only rule shares an upstream
+// budget and publishes a budget the rule can align to. No request was admitted.
+func newUpstreamBoundCostLimitKey(t *testing.T) upstreamBoundCostLimitKey {
+	t.Helper()
 	fixture, engine := newAccessKeyCostLimitHTTPFixture(t)
 	groupID, credentialID := newSubscriptionCredentialOnFixture(t, fixture)
 	auditConfig := requestaudit.Config{}
@@ -293,72 +405,67 @@ func TestAccessKeyCostLimitResetClearsUpstreamLocalUsage(t *testing.T) {
 			TotalNanoUSD: 120_000_000_000, Status: "approximate", Estimated: true,
 		},
 	})
-	ticket, decision := fixture.accessQuota.Admit(created.ID, now)
-	if !decision.Allowed {
-		t.Fatalf("Admit() = %#v", decision)
+	return upstreamBoundCostLimitKey{
+		serviceFixture: fixture, engine: engine, id: created.ID, rule: rule, now: now,
 	}
-	fixture.accessQuota.Complete(ticket, 15_000_000_000)
-	if dirty := fixture.accessQuota.DirtySnapshots(-1); len(dirty) == 0 {
+}
+
+// persistAccessQuotaCheckpoints writes dirty snapshots the way the checkpoint
+// persister does, so a restart sees what the runtime last held.
+func persistAccessQuotaCheckpoints(t *testing.T, fixture serviceFixture) {
+	t.Helper()
+	dirty := fixture.accessQuota.DirtySnapshots(-1)
+	if len(dirty) == 0 {
 		t.Fatal("complete did not mark quota checkpoint dirty")
-	} else {
-		if err := dbtx.Run(context.Background(), fixture.db, dbtx.Options{Mode: dbtx.Write, Operation: "test quota checkpoint"}, func(tx *gorm.DB) error {
-			for _, snapshot := range dirty {
-				result := tx.Model(&models.AccessKeyCostLimitState{}).
-					Where("rule_id = ? AND rule_revision = ? AND snapshot_version < ?", snapshot.RuleID, snapshot.RuleRevision, snapshot.SnapshotVersion).
-					Updates(map[string]any{
-						"used_nano_usd":        snapshot.UsedNanoUSD,
-						"window_started_at_ms": snapshot.WindowStartedAtMS,
-						"window_ends_at_ms":    snapshot.WindowEndsAtMS,
-						"window_generation":    snapshot.WindowGeneration,
-						"snapshot_version":     snapshot.SnapshotVersion,
-					})
-				if result.Error != nil {
-					return result.Error
-				}
-				if result.RowsAffected == 0 {
-					return errors.New("test quota checkpoint was stale or missing")
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+	}
+	if err := dbtx.Run(context.Background(), fixture.db, dbtx.Options{Mode: dbtx.Write, Operation: "test quota checkpoint"}, func(tx *gorm.DB) error {
 		for _, snapshot := range dirty {
-			fixture.accessQuota.Ack(snapshot.AccessKeyID, snapshot.RuleID, snapshot.RuleRevision, snapshot.SnapshotVersion)
+			result := tx.Model(&models.AccessKeyCostLimitState{}).
+				Where("rule_id = ? AND rule_revision = ? AND snapshot_version < ?", snapshot.RuleID, snapshot.RuleRevision, snapshot.SnapshotVersion).
+				Updates(map[string]any{
+					"used_nano_usd":        snapshot.UsedNanoUSD,
+					"window_started_at_ms": snapshot.WindowStartedAtMS,
+					"window_ends_at_ms":    snapshot.WindowEndsAtMS,
+					"window_generation":    snapshot.WindowGeneration,
+					"snapshot_version":     snapshot.SnapshotVersion,
+				})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return errors.New("test quota checkpoint was stale or missing")
+			}
 		}
-	}
-
-	response := serveAccessKeyCostLimitRequest(
-		t,
-		engine,
-		http.MethodPost,
-		fmt.Sprintf("/api/access-keys/%d/cost-limits/reset", created.ID),
-		fmt.Sprintf(`{"rule_ids":[%d]}`, rule.ID),
-		"",
-	)
-	if response.Code != http.StatusOK {
-		t.Fatalf("POST reset = %d %s, want 200", response.Code, response.Body.String())
-	}
-
-	windowEnd := now.Add(time.Duration(rule.PeriodSeconds) * time.Second)
-	view := fixture.accessQuota.Snapshot(created.ID, now.Add(time.Minute))
-	if len(view.Rules) != 1 || view.Rules[0].UsedNanoUSD != 0 || view.Rules[0].Status != accessquota.RuleStatusAvailable ||
-		view.Rules[0].WindowStartedAtMS == nil || *view.Rules[0].WindowStartedAtMS != now.UnixMilli() ||
-		view.Rules[0].WindowEndsAtMS == nil || *view.Rules[0].WindowEndsAtMS != windowEnd.UnixMilli() {
-		t.Fatalf("reset upstream runtime = %#v", view.Rules)
-	}
-	stored := loadAccessKeyCostLimitRules(t, fixture, created.ID)
-	if len(stored) != 1 || stored[0].RuleRevision != rule.RuleRevision+1 {
-		t.Fatalf("stored rules after reset = %#v", stored)
-	}
-	var state models.AccessKeyCostLimitState
-	if err := fixture.db.Where("rule_id = ?", rule.ID).Take(&state).Error; err != nil {
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if state.RuleRevision != rule.RuleRevision+1 || state.UsedNanoUSD != 0 ||
-		state.WindowGeneration != 1 || state.SnapshotVersion != 1 {
-		t.Fatalf("reset upstream state = %#v", state)
+	for _, snapshot := range dirty {
+		fixture.accessQuota.Ack(snapshot.AccessKeyID, snapshot.RuleID, snapshot.RuleRevision, snapshot.SnapshotVersion)
 	}
+}
+
+// restartAccessQuota replays startup against the durable rules and checkpoints.
+func restartAccessQuota(t *testing.T, fixture serviceFixture) *accessquota.Runtime {
+	t.Helper()
+	restarted := accessquota.NewRuntime()
+	manager := state.NewManager()
+	manager.SetSnapshotReconciler(controlAccessQuotaReconciler{runtime: restarted})
+	subscriptions, err := subscriptionruntime.NewRuntime(
+		fixture.channelRegistry, subscriptionproviders.Implementations()...,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loader := stateloader.NewWithCredentialValidation(
+		fixture.db, manager, state.NewCredentialRegistry(), fixture.channelRegistry,
+		subscriptions, fixture.encryption, restarted,
+	)
+	if err := loader.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restarted.PublishUpstreamBudgets(fixture.accessQuota.UpstreamBudgets())
+	return restarted
 }
 
 func newSubscriptionCredentialOnFixture(t *testing.T, fixture serviceFixture) (uint, uint) {

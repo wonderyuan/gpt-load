@@ -231,6 +231,7 @@ func reconcileAccessKeyCostLimitRules(
 				definition.ID,
 				currentRule.RuleRevision,
 				currentRule.RuleRevision+1,
+				false,
 			); err != nil {
 				return nil, err
 			}
@@ -294,42 +295,40 @@ func (s *Service) ResetAccessKeyCostLimitRules(
 				rule.ID,
 				rule.RuleRevision,
 				nextRevision,
+				rule.UpstreamAllocation != nil,
 			)
 			if err != nil {
 				return err
 			}
-			if rule.UpstreamAllocation != nil {
-				if currentState.WindowStartedAtMS != nil && currentState.WindowEndsAtMS != nil {
-					if err := tx.Model(&models.AccessKeyCostLimitState{}).
-						Where("rule_id = ? AND rule_revision = ?", rule.ID, nextRevision).
-						Update("window_generation", uint64(1)).Error; err != nil {
-						return app_errors.ParseDBError(err)
-					}
-					dynamicRule, err := stateloader.AccessQuotaRule(rule)
-					if err != nil {
-						return err
-					}
-					dynamicRule.Revision = nextRevision
-					install, installErr := s.accessQuota.PreparePeriodicRebase(
-						accessKeyID,
-						[]accessquota.Rule{dynamicRule},
-						[]accessquota.RestoredState{{
-							AccessKeyID:       accessKeyID,
-							RuleID:            rule.ID,
-							RuleRevision:      nextRevision,
-							UsedNanoUSD:       0,
-							WindowStartedAtMS: cloneCostLimitMilliseconds(currentState.WindowStartedAtMS),
-							WindowEndsAtMS:    cloneCostLimitMilliseconds(currentState.WindowEndsAtMS),
-							WindowGeneration:  1,
-							SnapshotVersion:   1,
-						}},
-					)
-					if installErr != nil {
-						return installErr
-					}
-					dynamicRebases = append(dynamicRebases, install)
-				}
+			if rule.UpstreamAllocation == nil ||
+				currentState.WindowStartedAtMS == nil || currentState.WindowEndsAtMS == nil {
+				continue
 			}
+			// The checkpoint written above is this seed. Restore rejects a rule
+			// without a window but with a generation, so the two must not diverge.
+			dynamicRule, err := stateloader.AccessQuotaRule(rule)
+			if err != nil {
+				return err
+			}
+			dynamicRule.Revision = nextRevision
+			install, installErr := s.accessQuota.PreparePeriodicRebase(
+				accessKeyID,
+				[]accessquota.Rule{dynamicRule},
+				[]accessquota.RestoredState{{
+					AccessKeyID:       accessKeyID,
+					RuleID:            rule.ID,
+					RuleRevision:      nextRevision,
+					UsedNanoUSD:       0,
+					WindowStartedAtMS: cloneCostLimitMilliseconds(currentState.WindowStartedAtMS),
+					WindowEndsAtMS:    cloneCostLimitMilliseconds(currentState.WindowEndsAtMS),
+					WindowGeneration:  1,
+					SnapshotVersion:   1,
+				}},
+			)
+			if installErr != nil {
+				return installErr
+			}
+			dynamicRebases = append(dynamicRebases, install)
 		}
 		return nil
 	}, func() error {
@@ -343,23 +342,33 @@ func (s *Service) ResetAccessKeyCostLimitRules(
 	return err
 }
 
+// resetAccessKeyCostLimitRuleState advances a rule's checkpoint to nextRevision
+// with an empty ledger and returns the checkpoint as it was before the reset.
+// keepWindow is for upstream-bound rules, whose window belongs to the upstream
+// account: an active rule keeps its window and the caller stages the matching
+// rebase. An inactive rule restarts like any other.
 func resetAccessKeyCostLimitRuleState(
 	tx *gorm.DB,
 	ruleID uint,
 	currentRevision uint64,
 	nextRevision uint64,
+	keepWindow bool,
 ) (models.AccessKeyCostLimitState, error) {
 	var currentState models.AccessKeyCostLimitState
 	if err := tx.Where("rule_id = ?", ruleID).Take(&currentState).Error; err != nil {
-		return models.AccessKeyCostLimitState{}, err
+		return models.AccessKeyCostLimitState{}, app_errors.ParseDBError(err)
 	}
 	updates := map[string]any{
-		"rule_revision":        nextRevision,
-		"used_nano_usd":        int64(0),
-		"window_started_at_ms": nil,
-		"window_ends_at_ms":    nil,
-		"window_generation":    uint64(0),
-		"snapshot_version":     uint64(1),
+		"rule_revision":    nextRevision,
+		"used_nano_usd":    int64(0),
+		"snapshot_version": uint64(1),
+	}
+	if keepWindow && currentState.WindowStartedAtMS != nil && currentState.WindowEndsAtMS != nil {
+		updates["window_generation"] = uint64(1)
+	} else {
+		updates["window_started_at_ms"] = nil
+		updates["window_ends_at_ms"] = nil
+		updates["window_generation"] = uint64(0)
 	}
 	result := tx.Model(&models.AccessKeyCostLimitState{}).
 		Where("rule_id = ? AND rule_revision = ?", ruleID, currentRevision).
