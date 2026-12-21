@@ -288,10 +288,11 @@ func TestAccessKeyCostLimitResetClearsUpstreamLocalUsage(t *testing.T) {
 		t.Fatalf("POST reset = %d %s, want 200", response.Code, response.Body.String())
 	}
 
-	windowEnd := key.now.Add(time.Duration(key.rule.PeriodSeconds) * time.Second)
+	windowEnd := key.now.Add(time.Hour)
+	windowStart := windowEnd.Add(-time.Duration(key.rule.PeriodSeconds) * time.Second)
 	view := key.accessQuota.Snapshot(key.id, key.now.Add(time.Minute))
 	if len(view.Rules) != 1 || view.Rules[0].UsedNanoUSD != 0 || view.Rules[0].Status != accessquota.RuleStatusAvailable ||
-		view.Rules[0].WindowStartedAtMS == nil || *view.Rules[0].WindowStartedAtMS != key.now.UnixMilli() ||
+		view.Rules[0].WindowStartedAtMS == nil || *view.Rules[0].WindowStartedAtMS != windowStart.UnixMilli() ||
 		view.Rules[0].WindowEndsAtMS == nil || *view.Rules[0].WindowEndsAtMS != windowEnd.UnixMilli() {
 		t.Fatalf("reset upstream runtime = %#v", view.Rules)
 	}
@@ -305,7 +306,7 @@ func TestAccessKeyCostLimitResetClearsUpstreamLocalUsage(t *testing.T) {
 	}
 	if state.RuleRevision != key.rule.RuleRevision+1 || state.UsedNanoUSD != 0 ||
 		state.WindowGeneration != 1 || state.SnapshotVersion != 1 ||
-		state.WindowStartedAtMS == nil || *state.WindowStartedAtMS != key.now.UnixMilli() ||
+		state.WindowStartedAtMS == nil || *state.WindowStartedAtMS != windowStart.UnixMilli() ||
 		state.WindowEndsAtMS == nil || *state.WindowEndsAtMS != windowEnd.UnixMilli() {
 		t.Fatalf("reset upstream state = %#v", state)
 	}
@@ -318,8 +319,8 @@ func TestAccessKeyCostLimitResetClearsUpstreamLocalUsage(t *testing.T) {
 	}
 }
 
-// An upstream-bound rule that has not opened a window yet resets like a fixed one.
-func TestAccessKeyCostLimitResetOfIdleUpstreamRuleRestartsInactive(t *testing.T) {
+// An idle upstream-bound rule can open the confirmed window without any requests.
+func TestAccessKeyCostLimitResetOfIdleUpstreamRuleUsesCurrentWindow(t *testing.T) {
 	t.Parallel()
 	key := newUpstreamBoundCostLimitKey(t)
 
@@ -338,18 +339,16 @@ func TestAccessKeyCostLimitResetOfIdleUpstreamRuleRestartsInactive(t *testing.T)
 	if err := key.db.Where("rule_id = ?", key.rule.ID).Take(&state).Error; err != nil {
 		t.Fatal(err)
 	}
+	wantEnd := key.now.Add(time.Hour).UnixMilli()
 	if state.RuleRevision != key.rule.RuleRevision+1 || state.UsedNanoUSD != 0 ||
-		state.WindowStartedAtMS != nil || state.WindowEndsAtMS != nil ||
-		state.WindowGeneration != 0 || state.SnapshotVersion != 1 {
+		state.WindowStartedAtMS == nil || state.WindowEndsAtMS == nil || *state.WindowEndsAtMS != wantEnd ||
+		state.WindowGeneration != 1 || state.SnapshotVersion != 1 {
 		t.Fatalf("idle upstream state = %#v", state)
 	}
 
 	restarted := restartAccessQuota(t, key.serviceFixture)
-	if _, decision := restarted.Admit(key.id, key.now); !decision.Allowed {
-		t.Fatalf("Admit() after restart = %#v", decision)
-	}
 	if got := restarted.Snapshot(key.id, key.now).Rules[0]; got.UsedNanoUSD != 0 ||
-		got.WindowGeneration != 1 || got.WindowStartedAtMS == nil {
+		got.WindowGeneration != 1 || got.WindowEndsAtMS == nil || *got.WindowEndsAtMS != wantEnd {
 		t.Fatalf("window after restart = %#v", got)
 	}
 }
@@ -400,7 +399,7 @@ func newUpstreamBoundCostLimitKey(t *testing.T) upstreamBoundCostLimitKey {
 	}
 	fixture.accessQuota.PublishUpstreamBudgets(map[accessquota.UpstreamSource]accessquota.UpstreamBudget{
 		allocation.Source: {
-			ObservationVersion: 1, StartedAtMS: now.UnixMilli(), EndsAtMS: now.Add(time.Hour).UnixMilli(),
+			ObservationVersion: 1, StartedAtMS: now.Add(-4 * time.Hour).UnixMilli(), EndsAtMS: now.Add(time.Hour).UnixMilli(),
 			ObservedAtMS: now.UnixMilli(), UpdatedAtMS: now.UnixMilli(),
 			TotalNanoUSD: 120_000_000_000, Status: "approximate", Estimated: true,
 		},

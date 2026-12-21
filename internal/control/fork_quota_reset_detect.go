@@ -156,12 +156,7 @@ func quotaResetWindows(response CredentialObservationResponse) []quotaResetWindo
 		}
 		// Providers can swap primary/secondary display slots. A named source +
 		// period + scope is stable; only source-less windows need their native ID.
-		id := ""
-		if window.SourceID == "" {
-			id = window.ID
-		}
-		identity, _ := json.Marshal([]any{window.SourceID, *window.WindowSeconds, window.Scope, id})
-		key := quotaResetHash(string(identity))
+		key := quotaResetWindowKey(window.SourceID, window.ID, window.Scope, *window.WindowSeconds)
 		counts[key]++
 		periods[*window.WindowSeconds]++
 		result = append(result, quotaResetWindow{Key: key, Source: safeInternalErrorCode(window.SourceID), Period: *window.WindowSeconds,
@@ -175,6 +170,14 @@ func quotaResetWindows(response CredentialObservationResponse) []quotaResetWindo
 		}
 	}
 	return filtered
+}
+
+func quotaResetWindowKey(sourceID, windowID, scope string, period int64) string {
+	if sourceID != "" {
+		windowID = ""
+	}
+	identity, _ := json.Marshal([]any{sourceID, period, scope, windowID})
+	return quotaResetHash(string(identity))
 }
 
 func quotaResetClassify(old, next quotaResetWindow, observedMS int64) string {

@@ -91,6 +91,18 @@ func (s *Service) quotaResetFence(ctx context.Context, ids []uint) (func(), bool
 	}
 }
 
+func quotaResetRuleMatches(rule accessquota.Rule, groupID, credentialID uint, period int64, windowKey string) bool {
+	if rule.Kind != accessquota.KindPeriodic || rule.PeriodSeconds != period {
+		return false
+	}
+	if !rule.Upstream.Enabled() {
+		return true
+	}
+	source := rule.Upstream.Source
+	return source.GroupID == groupID && source.CredentialID == credentialID &&
+		quotaResetWindowKey(source.SourceID, source.WindowID, "account", period) == windowKey
+}
+
 func (s *Service) quotaResetKeyIDs(event quotaResetEvent, allowlist []uint) []uint {
 	var ids []uint
 	current := s.manager.Current()
@@ -103,7 +115,7 @@ func (s *Service) quotaResetKeyIDs(event quotaResetEvent, allowlist []uint) []ui
 			continue
 		}
 		for _, rule := range key.CostLimitRules {
-			if rule.Kind == accessquota.KindPeriodic && !rule.Upstream.Enabled() && rule.PeriodSeconds == event.Period {
+			if quotaResetRuleMatches(rule, event.GroupID, event.CredentialID, event.Period, event.WindowKey) {
 				ids = append(ids, id)
 				break
 			}
@@ -196,6 +208,7 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 	}
 	var input state.CompileInput
 	var installers []func() error
+	var budgets map[accessquota.UpstreamSource]accessquota.UpstreamBudget
 	err = s.withControlTransaction(ctx, func(tx *gorm.DB) error {
 		if previous, exists, err := s.quotaResetReceiptDB(tx, event); err != nil {
 			return err
@@ -307,25 +320,59 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 				if native.Rule != rule {
 					return errors.New("quota reset runtime definition mismatch")
 				}
-				if rule.Kind != accessquota.KindPeriodic || rule.Upstream.Enabled() || rule.PeriodSeconds != event.Period {
+				if !quotaResetRuleMatches(rule, event.GroupID, event.CredentialID, event.Period, event.WindowKey) {
 					continue
+				}
+				start, end := event.EndMS-event.Period*1000, event.EndMS
+				if rule.Upstream.Enabled() {
+					source := rule.Upstream.Source
+					if !upstreamQuotaSourceMatches(source, accounts[0], group) {
+						return skip("identity_changed")
+					}
+					sample, status := upstreamQuotaWindow(observation, accounts[0], source, nowMS)
+					if status != "" || sample.observedAtMS < event.CreatedMS {
+						return skip("pending_fresh")
+					}
+					if !quotaResetSameAnchor(sample.endMS, event.EndMS) {
+						return skip("outdated_event")
+					}
+					if budgets == nil {
+						budgets = s.accessQuota.UpstreamBudgets()
+					}
+					budget, ok := resetUpstreamQuotaAnchor(budgets[source], sample, nowMS, event.CreatedMS)
+					if !ok {
+						return skip("outdated_event")
+					}
+					budgets[source] = budget
+					start, end = budget.StartedAtMS, budget.EndsAtMS
+					checkpoint, ok := s.accessQuota.Checkpoint(id, rule.ID)
+					if !ok || checkpoint.RuleRevision != rule.Revision {
+						return errors.New("quota reset runtime checkpoint mismatch")
+					}
+					native.UsedNanoUSD = checkpoint.UsedNanoUSD
+					native.WindowStartedAtMS, native.WindowEndsAtMS = checkpoint.WindowStartedAtMS, checkpoint.WindowEndsAtMS
 				}
 				// Cross-source dedup is physical-window based, not 'usage == 0'. Never clear
 				// fees accrued after an earlier card/detector event aligned the same window.
-				if native.WindowEndsAtMS != nil && (quotaResetSameAnchor(*native.WindowEndsAtMS, event.EndMS) || *native.WindowEndsAtMS > event.EndMS && native.WindowStartedAtMS != nil && *native.WindowStartedAtMS > event.CreatedMS) {
-					aligned++
-					continue
+				if native.WindowEndsAtMS != nil && native.WindowStartedAtMS != nil {
+					same := quotaResetSameAnchor(*native.WindowEndsAtMS, end)
+					if rule.Upstream.Enabled() {
+						same = *native.WindowStartedAtMS == start && *native.WindowEndsAtMS == end
+					}
+					if same || *native.WindowEndsAtMS > end && *native.WindowStartedAtMS > event.CreatedMS {
+						aligned++
+						continue
+					}
 				}
 				if rule.Revision == ^uint64(0) {
 					return errors.New("quota reset revision overflow")
 				}
-				start := event.EndMS - event.Period*1000
 				var used int64
 				var err error
-				if settledNewWindow && start >= now.Add(-time.Duration(current.Settings.RequestLogRetentionDays)*24*time.Hour).UnixMilli() && current.Settings.RequestLogRetentionDays > 0 {
-					used, err = quotaResetLedgerSum(tx, id, start, event.EndMS)
+				if settledNewWindow && start >= event.EndMS-event.Period*1000 && start >= now.Add(-time.Duration(current.Settings.RequestLogRetentionDays)*24*time.Hour).UnixMilli() && current.Settings.RequestLogRetentionDays > 0 {
+					used, err = quotaResetLedgerSum(tx, id, start, end)
 				} else {
-					used, err = quotaResetLedgerSeed(tx, id, native, totalUsed, totalCount, intent, start, event.EndMS, now, current.Settings.RequestLogRetentionDays)
+					used, err = quotaResetLedgerSeed(tx, id, native, totalUsed, totalCount, intent, start, end, now, current.Settings.RequestLogRetentionDays)
 				}
 				if err != nil {
 					if errors.Is(err, errForkKeyCycleLedgerNotReady) {
@@ -334,7 +381,6 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 					return err
 				}
 				rule.Revision++
-				end := event.EndMS
 				seed := accessquota.RestoredState{AccessKeyID: id, RuleID: rule.ID, RuleRevision: rule.Revision, UsedNanoUSD: used, WindowStartedAtMS: &start, WindowEndsAtMS: &end, WindowGeneration: 1, SnapshotVersion: 1}
 				install, err := s.accessQuota.PreparePeriodicRebase(id, []accessquota.Rule{rule}, []accessquota.RestoredState{seed})
 				if err != nil {
@@ -367,6 +413,11 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 				result.Reason = "no_matching_dedicated_periodic_keys"
 			}
 		}
+		if budgets != nil {
+			if err := saveUpstreamQuotaBudgets(tx, budgets); err != nil {
+				return err
+			}
+		}
 		canonical, _ := json.Marshal(result)
 		if err := tx.Create(&models.ControlOperation{OperationID: event.ID, IdempotencyKey: event.ID, DigestVersion: 1, RequestDigest: digest, OperationKind: quotaResetSyncKind, ResourceIdentity: event.Digest, CanonicalResult: canonical, CompletedAtMS: &nowMS}).Error; err != nil {
 			return err
@@ -383,6 +434,9 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 	}
 	if err != nil {
 		return result, err
+	}
+	if budgets != nil {
+		s.accessQuota.PublishUpstreamBudgets(budgets)
 	}
 	for _, install := range installers {
 		if err := install(); err != nil {

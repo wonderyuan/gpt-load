@@ -1218,6 +1218,10 @@ func serviceErrorMessageID(
 		return "upstream_quota.binding"
 	case errUpstreamQuotaShare.Code:
 		return "upstream_quota.share"
+	case errUpstreamQuotaResetWindow.Code:
+		return "upstream_quota.reset_window"
+	case errAccessKeyCostLimitResetBusy.Code:
+		return "access_key.cost_limit_reset_busy"
 	case app_errors.ErrIdempotencyKeyRequired.Code:
 		return "idempotency.required"
 	case app_errors.ErrInvalidIdempotencyKey.Code:

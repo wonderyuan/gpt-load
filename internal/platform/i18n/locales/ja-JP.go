@@ -31,6 +31,8 @@ var MessagesJaJP = map[string]string{
 	"model_price.source_referenced":              "{{.source}} は削除できません。{{.dependents}} が参照中です。参照先を変更するか手動価格に切り替えてください",
 	"upstream_quota.binding":                     "対応するアカウント期間、専用グループ、同じ単位を指定してください。価格倍率とリクエスト監査は併用できません。",
 	"upstream_quota.share":                       "アカウントと期間ごとに配分元は一つ、合計は100%以下にしてください。",
+	"upstream_quota.reset_window":                "現在の上流クォータの期間を確認できなかったため、使用量はリセットされていません。アカウントのクォータを更新して再試行してください。",
+	"access_key.cost_limit_reset_busy":           "このキーで処理中のリクエストがあります。処理が完了してから再試行してください。",
 	"model_price.source_unavailable":             "参照元の価格は利用できなくなりました。別の参照元を選択してください",
 	"auth.invalid_key":                           "無効な認証キー",
 	"auth.forbidden":                             "現在のキーにはこの機能へのアクセス権がありません",

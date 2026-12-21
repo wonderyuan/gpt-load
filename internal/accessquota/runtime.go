@@ -282,12 +282,12 @@ func (runtime *Runtime) Admit(accessKeyID uint, now time.Time) (Ticket, Decision
 				endsAt := now.Add(time.Duration(rule.definition.PeriodSeconds) * time.Second).UnixMilli()
 				view.WindowStartedAtMS, view.WindowEndsAtMS = &nowMS, &endsAt
 			}
-			if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS != *view.WindowEndsAtMS {
-				if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS <= *view.WindowStartedAtMS {
-					rule.usedNanoUSD = 0
-					if rule.windowGeneration < math.MaxUint64 {
-						rule.windowGeneration++
-					}
+			// An overlapping budget only changes the effective view. The ledger
+			// still holds charges from its original window until a proven rebase.
+			if rule.windowEndsAtMS == nil || *rule.windowEndsAtMS <= *view.WindowStartedAtMS {
+				rule.usedNanoUSD = 0
+				if rule.windowGeneration < math.MaxUint64 {
+					rule.windowGeneration++
 				}
 				rule.windowStartedAtMS, rule.windowEndsAtMS = view.WindowStartedAtMS, view.WindowEndsAtMS
 				advanceVersion(rule)
@@ -399,6 +399,21 @@ func (runtime *Runtime) Snapshot(accessKeyID uint, now time.Time) View {
 	view.Recoverable = decision.Recoverable
 	view.NextAvailableAtMS = cloneInt64(decision.NextAvailableAtMS)
 	return view
+}
+
+// Checkpoint reads the physical ledger, before any upstream budget is projected
+// onto it. A caller rebasing a key must fence admissions before using it.
+func (runtime *Runtime) Checkpoint(accessKeyID, ruleID uint) (RestoredState, bool) {
+	entry := runtime.lockEntry(accessKeyID)
+	if entry == nil {
+		return RestoredState{}, false
+	}
+	defer entry.mu.Unlock()
+	rule := entry.byID[ruleID]
+	if rule == nil {
+		return RestoredState{}, false
+	}
+	return restoredState(accessKeyID, rule), true
 }
 
 func (runtime *Runtime) DirtySnapshots(limit int) []RestoredState {

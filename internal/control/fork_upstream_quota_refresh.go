@@ -100,7 +100,7 @@ func upstreamQuotaWindow(row models.CredentialObservation, credential models.Cre
 		storedCopy := stored.CredentialObservationSnapshot
 		storedCopy.QuotaWindows = []ObservationQuotaWindow{window}
 		sample = upstreamQuotaSample{window: window, startMS: start, endMS: *window.ResetAtMS, observedAtMS: observedMS, version: row.ObservationVersion,
-			observation: CredentialObservationResponse{State: string(row.State), Snapshot: &storedCopy, ObservedAtMS: &observedMS}}
+			observation: CredentialObservationResponse{State: string(row.State), Snapshot: &storedCopy, ObservedAtMS: &observedMS, LastAttemptAtMS: row.LastAttemptAtMS}}
 	}
 	if sample.observedAtMS == 0 {
 		return sample, "unsupported_window"
@@ -226,7 +226,7 @@ func (s *Service) recalculateUpstreamQuotas(ctx context.Context, target observat
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if s.manager.Current() != snapshot {
+	if s.manager.Current() != snapshot || !maps.Equal(previous, s.accessQuota.UpstreamBudgets()) {
 		return false, true, nil
 	}
 	if maps.Equal(previous, budgets) {
@@ -262,6 +262,16 @@ func (s *Service) recalculateUpstreamQuotas(ctx context.Context, target observat
 			budgets[source] = previous[source]
 		}
 	}
+	if err := saveUpstreamQuotaBudgets(s.db.WithContext(ctx), budgets); err != nil {
+		return false, false, err
+	}
+	s.accessQuota.PublishUpstreamBudgets(budgets)
+	return refreshed, false, nil
+}
+
+// The quota refresh and reset writers all hold writeMu. Resets pass their
+// existing transaction so the shared window and the key checkpoint commit together.
+func saveUpstreamQuotaBudgets(db *gorm.DB, budgets map[accessquota.UpstreamSource]accessquota.UpstreamBudget) error {
 	entries := make([]upstreamQuotaCacheEntry, 0, len(budgets))
 	for source, budget := range budgets {
 		if budget.ObservedAtMS > 0 {
@@ -285,14 +295,10 @@ func (s *Service) recalculateUpstreamQuotas(ctx context.Context, target observat
 	})
 	raw, err := json.Marshal(entries)
 	if err != nil {
-		return false, false, err
+		return err
 	}
-	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "key"}}, DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at_ms"})}).
-		Create(&models.SystemSetting{Key: upstreamQuotaCacheKey, Value: string(raw)}).Error; err != nil {
-		return false, false, err
-	}
-	s.accessQuota.PublishUpstreamBudgets(budgets)
-	return refreshed, false, nil
+	return db.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "key"}}, DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at_ms"})}).
+		Create(&models.SystemSetting{Key: upstreamQuotaCacheKey, Value: string(raw)}).Error
 }
 
 func upstreamBudgetResetPending(db *gorm.DB, source accessquota.UpstreamSource, observedAtMS int64) (bool, error) {
@@ -334,9 +340,7 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 		return upstreamQuotaFallback(old, nowMS, status)
 	}
 	group := credential.Group
-	if group == nil || !group.Enabled || credential.Status != models.CredentialStatusActive ||
-		stateloader.CredentialIdentityGeneration(credential.IdentityFingerprint, group.ChannelID, string(group.ConnectionType), json.RawMessage(group.Params)) != source.Identity ||
-		!s.supportsCredentialObservation(*group) {
+	if group == nil || !upstreamQuotaSourceMatches(source, credential, *group) || !s.supportsCredentialObservation(*group) {
 		old.Status, old.Suspended = "source_unavailable", true
 		return old, nil
 	}
@@ -358,20 +362,14 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 		return fallback("no_new_observation"), nil
 	}
 	sameWindow := sample.endMS == old.EndsAtMS || upstreamQuotaSameActiveAnchor(old, sample, nowMS)
-	if old.EndsAtMS != 0 && !sameWindow && sample.startMS < old.EndsAtMS {
+	if old.EndsAtMS != 0 && !sameWindow && sample.startMS < old.EndsAtMS && !upstreamQuotaCanReplaceUntrustedAnchor(old, sample) {
 		return fallback("overlapping_window"), nil
 	}
-	current := accessquota.UpstreamBudget{StartedAtMS: sample.startMS, EndsAtMS: sample.endMS, ObservedAtMS: sample.observedAtMS,
-		ObservationVersion: sample.version, UpdatedAtMS: nowMS}
+	current := newUpstreamQuotaAnchor(sample, nowMS)
 	if sameWindow {
 		current.StartedAtMS, current.EndsAtMS = old.StartedAtMS, old.EndsAtMS
 	}
-	providerExhausted := sample.window.State == "exhausted" || sample.window.Utilization != nil && *sample.window.Utilization == 1
-	if sample.window.Unit == "usd" {
-		_, _, remaining, valid := forkAccountProviderUSD(sample.window)
-		providerExhausted = providerExhausted || valid && remaining == "0"
-	}
-	if providerExhausted {
+	if upstreamQuotaExhausted(sample.window) {
 		current.Exhausted, current.Status = true, "upstream_exhausted"
 		if sameWindow && !old.Suspended {
 			current.TotalNanoUSD, current.Estimated, current.Evidence = old.TotalNanoUSD, old.Estimated, old.Evidence
@@ -424,6 +422,33 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 		current.Status = "approximate"
 	}
 	return current, nil
+}
+
+func newUpstreamQuotaAnchor(sample upstreamQuotaSample, nowMS int64) accessquota.UpstreamBudget {
+	return accessquota.UpstreamBudget{StartedAtMS: sample.startMS, EndsAtMS: sample.endMS,
+		ObservedAtMS: sample.observedAtMS, ObservationVersion: sample.version, UpdatedAtMS: nowMS}
+}
+
+// An anchor that never granted capacity or recorded exhaustion must not pin
+// later observations to an overlapping, obsolete window.
+func upstreamQuotaCanReplaceUntrustedAnchor(old accessquota.UpstreamBudget, sample upstreamQuotaSample) bool {
+	return old.TotalNanoUSD == 0 && !old.Exhausted && !old.Suspended &&
+		sample.version > old.ObservationVersion && sample.observedAtMS > old.ObservedAtMS &&
+		sample.startMS > old.StartedAtMS && sample.endMS > old.EndsAtMS
+}
+
+func upstreamQuotaSourceMatches(source accessquota.UpstreamSource, credential models.Credential, group models.Group) bool {
+	return group.ID == source.GroupID && credential.GroupID == group.ID && credential.ID == source.CredentialID &&
+		group.Enabled && credential.Status == models.CredentialStatusActive && source.Account == quotaResetIdentity(credential) &&
+		stateloader.CredentialIdentityGeneration(credential.IdentityFingerprint, group.ChannelID, string(group.ConnectionType), json.RawMessage(group.Params)) == source.Identity
+}
+
+func upstreamQuotaExhausted(window ObservationQuotaWindow) bool {
+	if window.State == "exhausted" || window.Utilization != nil && *window.Utilization == 1 {
+		return true
+	}
+	_, _, remaining, valid := forkAccountProviderUSD(window)
+	return window.Unit == "usd" && valid && remaining == "0"
 }
 
 func upstreamQuotaSameActiveAnchor(budget accessquota.UpstreamBudget, sample upstreamQuotaSample, nowMS int64) bool {

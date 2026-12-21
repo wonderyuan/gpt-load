@@ -69,7 +69,7 @@ func (s *Service) persistResetCreditSyncIntent(ctx context.Context, operation *m
 		intent.BeforeWindows = quotaResetWindows(value)
 	}
 	if intent.SyncAllowed && len(intent.BeforeWindows) > 0 {
-		_ = s.captureResetCreditLedgerBaseline(ctx, group.ID, intent) // Redemption remains available; linkage without proof fails closed.
+		_ = s.captureResetCreditLedgerBaseline(ctx, group.ID, credential.ID, intent) // Redemption remains available; linkage without proof fails closed.
 	}
 	stored.SyncIntent = intent
 	raw, err := json.Marshal(stored)
@@ -89,7 +89,7 @@ func (s *Service) persistResetCreditSyncIntent(ctx context.Context, operation *m
 	return nil
 }
 
-func (s *Service) captureResetCreditLedgerBaseline(ctx context.Context, groupID uint, intent *resetCreditSyncIntent) error {
+func (s *Service) captureResetCreditLedgerBaseline(ctx context.Context, groupID, credentialID uint, intent *resetCreditSyncIntent) error {
 	var ids []uint
 	current := s.manager.Current()
 	if current == nil {
@@ -100,8 +100,9 @@ func (s *Service) captureResetCreditLedgerBaseline(ctx context.Context, groupID 
 			continue
 		}
 		for _, rule := range key.CostLimitRules {
-			if rule.Kind == accessquota.KindPeriodic && !rule.Upstream.Enabled() && slices.ContainsFunc(intent.BeforeWindows, func(window quotaResetWindow) bool {
-				return window.UniquePeriod && window.Period == rule.PeriodSeconds && resetCreditPeriodAllowed(intent.ResetKind, window.Period)
+			if slices.ContainsFunc(intent.BeforeWindows, func(window quotaResetWindow) bool {
+				return window.UniquePeriod && resetCreditPeriodAllowed(intent.ResetKind, window.Period) &&
+					quotaResetRuleMatches(rule, groupID, credentialID, window.Period, window.Key)
 			}) {
 				ids = append(ids, id)
 				break

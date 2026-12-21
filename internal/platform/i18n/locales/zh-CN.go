@@ -31,6 +31,8 @@ var MessagesZhCN = map[string]string{
 	"model_price.source_referenced":              "无法移除 {{.source}}：{{.dependents}} 仍在关联它，请先更换关联或转为手动价格",
 	"upstream_quota.binding":                     "请选择支持的账户周期、唯一绑定分组及匹配单位，不得使用价格倍率或请求审查。绑定后的周期不可直接更改。",
 	"upstream_quota.share":                       "每个账户的同一周期只能使用一个额度来源，配置比例总计不得超过 100%。",
+	"upstream_quota.reset_window":                "暂时无法确认当前上游额度窗口，本次未重置。请同步账号额度后重试。",
+	"access_key.cost_limit_reset_busy":           "此密钥仍有请求在处理，请等待请求结束后重试。",
 	"model_price.source_unavailable":             "参考价格来源已不可用，请重新选择",
 	"auth.invalid_key":                           "无效的授权密钥",
 	"auth.forbidden":                             "当前密钥无权访问此功能",

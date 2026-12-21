@@ -31,6 +31,8 @@ var MessagesEnUS = map[string]string{
 	"model_price.source_referenced":              "Cannot remove {{.source}}: {{.dependents}} still follow it. Change their source or switch to manual pricing first",
 	"upstream_quota.binding":                     "Use a supported account window, one dedicated group, matching units, no price multipliers or request audit. A bound window cannot be changed in place.",
 	"upstream_quota.share":                       "Use one source per account and period. The configured shares must not exceed 100%.",
+	"upstream_quota.reset_window":                "The current upstream quota window could not be confirmed. No usage was reset. Refresh the account quota and retry.",
+	"access_key.cost_limit_reset_busy":           "This key has requests in progress. Retry after they finish.",
 	"model_price.source_unavailable":             "The reference price source is no longer available; select another source",
 	"auth.invalid_key":                           "Invalid authorization key",
 	"auth.forbidden":                             "The current key cannot access this feature",

@@ -21,6 +21,8 @@ const upstreamQuotaConfigLockKey = models.InternalSystemSettingPrefix + "fork_up
 
 var errUpstreamQuotaBinding = &app_errors.APIError{HTTPStatus: http.StatusBadRequest, Code: "UPSTREAM_QUOTA_BINDING", Message: "Unsupported upstream quota binding or routing configuration"}
 var errUpstreamQuotaShare = &app_errors.APIError{HTTPStatus: http.StatusBadRequest, Code: "UPSTREAM_QUOTA_SHARE", Message: "Use one source per account and period; allocation must not exceed 100%"}
+var errUpstreamQuotaResetWindow = &app_errors.APIError{HTTPStatus: http.StatusConflict, Code: "UPSTREAM_QUOTA_RESET_WINDOW", Message: "The upstream quota window could not be confirmed; refresh the account quota and retry"}
+var errAccessKeyCostLimitResetBusy = &app_errors.APIError{HTTPStatus: http.StatusConflict, Code: "ACCESS_KEY_COST_LIMIT_RESET_BUSY", Message: "The key has requests in progress; retry after they finish"}
 
 type UpstreamQuotaAllocation struct {
 	GroupID      uint   `json:"group_id"`
