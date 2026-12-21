@@ -318,29 +318,18 @@ systemctl list-timers gpt-load-backup.timer
 
 最初快照发现 WAL 临时文件关闭后使校验清单失效，已修复重测；旧目录保留并标记 `INVALID-CHECKSUMS`，不能恢复它。只有带 `COMPLETE` 且校验通过的快照可用。
 
-备份/发布共用 `.maintenance.lock`。手工更新必须持有该锁，避免备份期间变更程序版本或两份密钥。应用不会正常运行时自动轮换两份 key；不要手工并发轮换。
+发布走 `release.sh`（见下），不要手工改 `.env`，并避开每天 04:30 的备份时段。应用不会在运行时自动轮换两份 key；不要手工并发轮换。
 
 ## 后续 Fork 构建、更新与回滚
 
-维护一个本机交付入口，不建设 CI 平台：
+发布只有一条命令，在本机仓库里执行：
 
 ```sh
-# 在本机 Fork 内，先提交真正的应用源码变更（本次没有代提交）。
-bash deploy/aliyun/release.sh aliyun
+deploy/aliyun/release.sh            # 构建、打镜像、用生产数据副本预演、上线、健康检查；起不来自动回滚
+deploy/aliyun/release.sh rollback   # 回到上一个镜像
 ```
 
-依赖已有 Go/Node/npx/crane/SSH。默认脚本拒绝未提交的应用源码；用户只授权开发部署而未授权提交时，可显式运行 `bash deploy/aliyun/release.sh aliyun --snapshot`。该模式从 Git 管理范围内的源码建立隔离副本，拒绝密钥/数据库/运行目录，以内容指纹和 base HEAD 共同标记版本，保留 source.tar.gz/source.sha256/release.json，不以旧提交冒充新代码；默认干净提交路径保持不变。锁定 pnpm11.17，从隔离源码副本构建前端再交叉编译 Go，crane 下载 Dockerfile 指定的 Alpine digest，经 SSH 交付。服务器**仅使用现有 Dockerfile 的 runtime/prebuilt 段打包，不执行 Go/前端编译、不启动构建虚拟机**。镜像 tag 含完整 SHA 和每次构建时间标识，拒绝覆盖已有发布 tag，记录 binary SHA256/OCI revision，输出不可变 RepoDigest；产物位于 gitignored build 与服务器 releases。无需镜像仓库凭据，生产不依赖拉取 GHCR。该命令不自动激活、覆盖生产 .env 或清理旧镜像。
+怎么干活、哪些流程不要做，见仓库根目录的 `AGENTS.md`。
 
-更新激活步骤：
-
-1. 在当前版本运行备份；核对新镜像 revision/digest、构建结果，保留旧 digest 与备份。
-2. 进入维护窗口，以 `flock /opt/gpt-load/.maintenance.lock` 互斥，只修改私有 `.env` 的 GPT_LOAD_IMAGE；`docker compose config --quiet && docker compose up -d --pull never --no-build`。
-3. 验证 health、认证、设置、流式、资源与保留服务。若有真实凭据，最小 Token 请求验证，不进行大规模压测。
-4. **无迁移、且旧程序兼容当前库**才允许仅切回旧 digest。涉及迁移必须配套恢复旧数据库、auth.key、encryption.key 及私有配置。
-5. 恢复时只停止 GPT-Load；先将失败后的 data 留存到新的 root-only 目录，不覆盖删除。在新暂存目录校验 SHA256SUMS、quick_check 和版本，再恢复配套文件，保证 UID/GID=10001:10001、目录0700、key/db0600；使用旧镜像启动并重新验收。备份后的新增写入会丢失，需明确告知。
-
-本次已演练独立数据恢复、重启持久化，以及“原始程序基线 → 脚本生成的 prebuilt 镜像 → 原始程序基线”的实际切换，管理员 key、加密 key 和 SQLite 设置保持不变，记录在服务器 `releases/rollback-demo.json`。首次同 SHA 重复构建复用 tag 导致旧 digest 失去可寻址引用，运行容器未中断；已重新打包保留原基线，脚本修正为每次唯一发布 tag，备份元数据改从实际容器取得，不依赖可能已被替换的 tag。旧失败备份目录未删除、没有 COMPLETE。
-
-不同应用版本的 schema 迁移回滚**没有验证**，不能据同一 SHA 的镜像切换演练推断跨版本迁移安全。
 
 **判断：三个正常账号的真实模型调用已验证，可用 `https://ai.yuanundo.top/v1` 进行小范围试用；ChatGPT/Grok走新加坡区内自动故障切换、GLM直连。仍需关注双网关共用OAuth刷新令牌的长期冲突、codex12重新授权、真实大上下文峰值及当前备案接入核验；不能将一轮最小调用宣称为长期稳定性保证。**
