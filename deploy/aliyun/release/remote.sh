@@ -265,6 +265,7 @@ case "$ACTION" in
       *) "$ACTION" ;;
     esac
     ;;
-  stop | verify | rollback) "$ACTION" ;;
+  stop) remove_rehearsal ;;
+  verify | rollback) "$ACTION" ;;
   *) echo "unknown action: $ACTION" >&2; exit 2 ;;
 esac
