@@ -240,12 +240,12 @@ func (s *Service) readyResetCreditEvent(ctx context.Context, event quotaResetEve
 		}
 		return event, nil, "", err
 	}
-	fresh := mapCredentialObservation(observation)
 	after := max(intent.DispatchMS, *operation.CompletedAtMS)
 	if result.RedeemedAtMS != nil {
 		after = max(after, *result.RedeemedAtMS)
 	}
 	nowMS := s.now().UnixMilli()
+	fresh := persistedQuotaResetObservation(observation, after, nowMS)
 	if observation.IdentityFingerprint != credential.IdentityFingerprint || !quotaResetFresh(fresh) || *fresh.LastAttemptAtMS <= after || *fresh.ObservedAtMS > nowMS || nowMS-*fresh.ObservedAtMS > int64(10*time.Minute/time.Millisecond) {
 		return event, nil, "pending_fresh", nil
 	}

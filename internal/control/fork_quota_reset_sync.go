@@ -254,8 +254,8 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 			}
 			return err
 		}
-		latest := mapCredentialObservation(observation)
-		if observation.IdentityFingerprint != accounts[0].IdentityFingerprint || !quotaResetFresh(latest) || *observation.ObservedAtMS < event.CreatedMS || *observation.ObservedAtMS > nowMS || nowMS-*observation.ObservedAtMS > int64(10*time.Minute/time.Millisecond) {
+		latest := persistedQuotaResetObservation(observation, event.CreatedMS, nowMS)
+		if observation.IdentityFingerprint != accounts[0].IdentityFingerprint || !quotaResetFresh(latest) || *latest.ObservedAtMS < event.CreatedMS || *latest.ObservedAtMS > nowMS || nowMS-*latest.ObservedAtMS > int64(10*time.Minute/time.Millisecond) {
 			return skip("pending_fresh")
 		}
 		matched := false

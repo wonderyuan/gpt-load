@@ -11,10 +11,12 @@ import {
   type AccessKey,
   type CostRule,
 } from '@modern/api/access-keys'
+import { refreshCredentialQuota } from '@modern/api/credential-actions'
 import { useMessages } from '@modern/app/messages'
 import { AppCheckbox, AppConfirmDialog } from '@modern/components/ui'
 import { useLoadingActivity } from '@modern/components/ui/loading'
 import { useApiClient } from '@shared/http/client-context'
+import { ApiError } from '@shared/http/errors'
 import { periodUnits } from './access-key-draft'
 
 const props = defineProps<{ row: AccessKey }>()
@@ -54,15 +56,34 @@ async function reset(): Promise<void> {
   error.value = ''
   let completed = false
   try {
-    await resetAccessQuota(client, props.row.id, [...selected.value], controller.signal)
+    const ids = [...selected.value]
+    try {
+      await resetAccessQuota(client, props.row.id, ids, controller.signal)
+    } catch (cause) {
+      // This conflict explicitly means the transaction did not reset anything.
+      // Refresh only the bound account and retry once, never retry an unknown
+      // network/server outcome that might already have committed.
+      if (!(cause instanceof ApiError) || cause.code !== 'UPSTREAM_QUOTA_RESET_WINDOW') {
+        throw cause
+      }
+      const source = rules.find((rule) => ids.includes(rule.id) && rule.upstream)?.upstream
+      if (!source) throw cause
+      await refreshCredentialQuota(client, source.group_id, source.credential_id, controller.signal)
+      await resetAccessQuota(client, props.row.id, ids, controller.signal)
+    }
     if (controller.signal.aborted) return
     completed = true
     await Promise.allSettled([
       cache.invalidateQueries({ queryKey: accessDetailKey(props.row.id) }),
       cache.invalidateQueries({ queryKey: accessKeysKey }),
     ])
-  } catch {
-    if (!controller.signal.aborted) error.value = t('accessKeys.resetUnknown')
+  } catch (cause) {
+    if (!controller.signal.aborted) {
+      error.value =
+        cause instanceof ApiError && cause.status >= 400 && cause.status < 500
+          ? cause.message
+          : t('accessKeys.resetUnknown')
+    }
   } finally {
     pending.value = false
     emit('pending', false)

@@ -474,6 +474,10 @@ func (s *Service) refreshCredentialObservationOnce(
 			snapshot.ResetCredits = previousSnapshot.ResetCredits
 		case observation.Partial && !observation.QuotaObserved:
 			state = models.CredentialObservationStale
+		case observation.Partial && observation.QuotaObserved && len(snapshot.QuotaWindowObservedAtMS) == 0:
+			// A partial response can still contain a complete, current quota
+			// observation. Persist its field timestamps for reset confirmation.
+			snapshot.QuotaWindowObservedAtMS = scopedObservationQuotaTimes(snapshot.QuotaWindows, len(freshWindows), quotaObservedMS, previousSnapshot)
 		}
 		if !observation.Partial || observation.QuotaObserved {
 			if snapshot.Credits == nil && channelID == channel.Codex {
@@ -548,21 +552,13 @@ func (s *Service) refreshCredentialObservationOnce(
 			s.registry.RestoreObservedQuotaCooldowns(credentialID, observationStartedMS)
 		}
 		if mode == observationRefreshAutomatic && observation.Partial && len(freshWindows) > 0 {
-			// The monitor may use quota evidence even if a non-quota endpoint
-			// (e.g. reset-card inventory) failed. Never expose preserved windows
-			// as fresh evidence; this detached result is automatic-only.
-			fresh := snapshot.CredentialObservationSnapshot
-			fresh.ResetCredits, fresh.ResetCreditsAvailable = nil, nil
-			fresh.QuotaWindows = nil
-			for _, window := range freshWindows {
-				fresh.QuotaWindows = append(fresh.QuotaWindows, ObservationQuotaWindow{
-					SourceID: window.SourceID, ID: window.ID, Scope: window.Scope, Unit: window.Unit,
-					Used: window.Used, Limit: window.Limit, Utilization: window.Utilization,
-					ResetAtMS: window.ResetAtMS, WindowSeconds: window.WindowSeconds,
-					ModelIDs: window.ModelIDs, State: window.State, IsPrimary: window.IsPrimary,
-				})
+			// The monitor and its later transaction must use the same persisted,
+			// current quota evidence, not preserved or mixed-time windows.
+			fresh := persistedQuotaResetObservation(row, quotaObservedMS, completedMS)
+			if quotaResetFresh(fresh) {
+				fresh.Snapshot.ResetCredits, fresh.Snapshot.ResetCreditsAvailable = nil, nil
+				response = fresh
 			}
-			response.Snapshot, response.LastErrorCode = &fresh, ""
 		}
 		return response, nil
 	}

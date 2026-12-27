@@ -63,7 +63,13 @@ func upstreamQuotaWindow(row models.CredentialObservation, credential models.Cre
 	}
 	var sample upstreamQuotaSample
 	for index, window := range stored.QuotaWindows {
-		if window.ID != source.WindowID || window.SourceID != source.SourceID || window.WindowSeconds == nil || *window.WindowSeconds != source.PeriodSeconds {
+		if window.SourceID != source.SourceID || window.WindowSeconds == nil || *window.WindowSeconds != source.PeriodSeconds {
+			continue
+		}
+		// Named account windows can move between the provider's primary and
+		// secondary display slots. Match their stable source and period, just
+		// as reset detection does. Unnamed and credit windows retain exact IDs.
+		if window.ID != source.WindowID && (source.SourceID == "" || window.Scope != "account" || len(window.ModelIDs) != 0) {
 			continue
 		}
 		if sample.observedAtMS != 0 {

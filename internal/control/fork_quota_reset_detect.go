@@ -117,6 +117,47 @@ func quotaResetFresh(response CredentialObservationResponse) bool {
 		*response.LastAttemptAtMS > 0 && *response.ObservedAtMS >= *response.LastAttemptAtMS
 }
 
+// persistedQuotaResetObservation reconstructs the monitor's fresh quota-only
+// evidence from storage. A failed account/card endpoint must not block a
+// confirmed quota reset, but preserved or mixed-time quota fields cannot prove it.
+func persistedQuotaResetObservation(row models.CredentialObservation, notBefore, nowMS int64) CredentialObservationResponse {
+	response := mapCredentialObservation(row)
+	response.ObservedAtMS = row.ObservedAtMS
+	if row.State != models.CredentialObservationFresh || row.ObservedAtMS == nil || row.LastAttemptAtMS == nil ||
+		(row.LastErrorCode != "" && row.LastErrorCode != "observation_partial") {
+		return response
+	}
+	var stored credentialObservationSnapshotRecord
+	if json.Unmarshal(row.SnapshotJSON, &stored) != nil {
+		return response
+	}
+	if len(stored.QuotaWindowObservedAtMS) == 0 {
+		return response // Legacy complete observations are still checked by the caller.
+	}
+	fresh := stored.CredentialObservationSnapshot
+	fresh.QuotaWindows = nil
+	observedMS := int64(0)
+	for index, window := range stored.QuotaWindows {
+		if index >= len(stored.QuotaWindowObservedAtMS) {
+			continue
+		}
+		times := stored.QuotaWindowObservedAtMS[index]
+		if times.Usage != times.State || times.Usage != times.Reset || times.Usage <= 0 ||
+			times.Usage < max(notBefore, *row.LastAttemptAtMS) || times.Usage > nowMS {
+			continue
+		}
+		fresh.QuotaWindows = append(fresh.QuotaWindows, window)
+		if observedMS == 0 || times.Usage < observedMS {
+			observedMS = times.Usage
+		}
+	}
+	response.Snapshot, response.ObservedAtMS = &fresh, &observedMS
+	if observedMS != 0 {
+		response.LastErrorCode = ""
+	}
+	return response
+}
+
 func quotaResetPercent(window ObservationQuotaWindow) (float64, bool) {
 	finite := func(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0 }
 	var percent float64
