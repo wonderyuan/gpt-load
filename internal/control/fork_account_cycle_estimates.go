@@ -115,7 +115,9 @@ func (s *Service) forkAccountCycleEstimatesWithLedger(ctx context.Context, group
 			window.SourceID != "" && window.SourceID != group.ChannelID {
 			continue
 		}
-		if requireUnadjustedUSD && ratio.Cmp(big.NewRat(1, 20)) < 0 {
+		// A positive utilization with enough matched priced samples is usable,
+		// even early in a reset window. Only zero cannot be extrapolated.
+		if requireUnadjustedUSD && ratio.Sign() == 0 {
 			estimate.blockedReason = "low_utilization"
 			estimate.Evidence = accessquota.UpstreamBudgetEvidence{Basis: upstreamQuotaObservedCostBasis, WindowFromMS: fromMS, WindowToMS: toMS,
 				UsedRatio: strconv.FormatFloat(*window.Utilization, 'f', -1, 64), PricedUSD: "0"}

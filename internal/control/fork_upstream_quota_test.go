@@ -56,12 +56,13 @@ func TestUpstreamQuotaApproximationRequiresUsableRatioAndPaidSamples(t *testing.
 		name, status string
 		ratio        float64
 		paid         int64
+		want         int64
 	}{
-		{"too little utilization", "fallback:low_utilization", .049, 8183},
-		{"no utilization", "fallback:low_utilization", 0, 8183},
-		{"no paid samples", "fallback:small_sample", .50, 0},
-		{"invalid utilization", "fallback:invalid_utilization", 1.01, 8183},
-		{"enough partial evidence", "approximate", .50, 8183},
+		{"early window with enough samples", "approximate", .03, 8183, 8_016_000_000_000},
+		{"no utilization", "fallback:low_utilization", 0, 8183, 12_000_000_000},
+		{"no paid samples", "fallback:small_sample", .50, 0, 12_000_000_000},
+		{"invalid utilization", "fallback:invalid_utilization", 1.01, 8183, 12_000_000_000},
+		{"enough partial evidence", "approximate", .50, 8183, 480_960_000_000},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture, groupID, credentialID := newSubscriptionCredentialFixture(t)
@@ -79,10 +80,7 @@ func TestUpstreamQuotaApproximationRequiresUsableRatioAndPaidSamples(t *testing.
 			if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			want := int64(12_000_000_000)
-			if test.status == "approximate" {
-				want = 480_960_000_000
-			}
+			want := test.want
 			if got := fixture.service.accessQuota.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != test.status || got.EffectiveLimitNanoUSD != want {
 				t.Fatalf("budget = %#v, status = %s; want %s / %d", got, got.UpstreamView.Status, test.status, want)
 			}
