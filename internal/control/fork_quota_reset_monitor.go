@@ -92,10 +92,22 @@ func newQuotaResetMonitor(s *Service) (*quotaResetMonitor, error) {
 		if len(body) > 16<<20 || json.Unmarshal(body, &monitor.state) != nil || monitor.state.Version != 1 || monitor.state.Cursors == nil {
 			return nil, errors.New("invalid quota reset monitor state")
 		}
-		for _, event := range monitor.state.Events {
+		for index := range monitor.state.Events {
+			event := &monitor.state.Events[index]
 			digest, decodeErr := hex.DecodeString(event.Digest)
 			if decodeErr != nil || len(digest) != 32 || event.ID != quotaResetUUID(event.Digest) {
 				return nil, errors.New("invalid quota reset monitor event")
+			}
+			// Older builds could time out an already confirmed reset while waiting
+			// for requests to drain. Recover only the still-current cursor window;
+			// syncQuotaReset revalidates the fresh account, target and receipt.
+			if event.Kind != "card" && event.DecisionDone && event.SkipReason == "outdated_event" && event.SyncAllowed && event.EndMS > s.now().UnixMilli() {
+				cursor := monitor.state.Cursors[event.CredentialID]
+				if cursor != nil && cursor.GroupID == event.GroupID && cursor.Identity == event.Identity && cursor.Target == event.Target {
+					if window, ok := cursor.Windows[event.WindowKey]; ok && window.UniquePeriod && quotaResetSameAnchor(window.EndMS, event.EndMS) {
+						event.DecisionDone, event.DecisionNextMS = false, 0
+					}
+				}
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {

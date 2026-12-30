@@ -125,8 +125,8 @@ func (s *Service) quotaResetKeyIDs(event quotaResetEvent, allowlist []uint) []ui
 	return ids
 }
 
-// A narrow durable writer: fence/drain affected ACTIVE keys, prove the retained
-// ledger under the same DB snapshot as the mutation, commit revision+seed+receipt,
+// A narrow durable writer: fence admissions, seed from the retained ledger
+// under the same DB snapshot as the mutation, commit revision+seed+receipt,
 // stage seeds, then publish. Never route an unstaged committed seed through the
 // generic writeConfig failure recovery (which would publish a zero revision).
 func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (quotaResetSyncResult, error) {
@@ -183,24 +183,30 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 		result.Reason = "no_matching_dedicated_periodic_keys"
 		return result, nil
 	}
-	release, ok := s.quotaResetFence(ctx, ids)
+	var release func()
+	var ok bool
+	if event.Kind == "card" {
+		release, ok = s.quotaResetFence(ctx, ids)
+	} else {
+		release, ok = s.manager.Concurrency().BeginAccessKeyFence(ids)
+	}
 	if !ok {
 		result.Reason = "keys_busy"
 		return result, nil
 	}
 	defer release()
-	settledNewWindow := false
 	if intent == nil {
 		if waiter, ok := s.requestLogs.(interface {
 			AwaitSettled(context.Context, int64) error
 		}); ok {
 			settleCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			settledNewWindow = waiter.AwaitSettled(settleCtx, event.EndMS-event.Period*1000) == nil
+			_ = waiter.AwaitSettled(settleCtx, event.EndMS-event.Period*1000)
 			cancel()
 		}
 	}
-	// Complete precedes Emit, and fence release precedes neither. Equality against
-	// native usage below additionally fails closed while async logs are pending.
+	// Existing requests may complete across publication. Their old periodic ticket
+	// revisions cannot charge the rebased window; total/unchanged rules still accrue.
+	// Seed confirmed resets from completed logs already retained in the new window.
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if err := s.enforceOperationRecoveryBarrierLocked(ctx, 0); err != nil {
@@ -244,7 +250,7 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 		}
 		now := s.now()
 		nowMS := now.UnixMilli()
-		if event.EndMS <= nowMS || event.EndMS-event.Period*1000 > nowMS || event.CreatedMS > nowMS || nowMS-event.CreatedMS > int64(10*time.Minute/time.Millisecond) {
+		if event.EndMS <= nowMS || event.EndMS-event.Period*1000 > nowMS || event.CreatedMS > nowMS || event.Kind == "card" && nowMS-event.CreatedMS > int64(10*time.Minute/time.Millisecond) {
 			return skip("outdated_event")
 		}
 		var observation models.CredentialObservation
@@ -273,7 +279,7 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 		}
 		aligned := 0
 		for _, id := range ids {
-			if s.manager.Concurrency().AccessKeyCurrent(id) != 0 {
+			if event.Kind == "card" && s.manager.Concurrency().AccessKeyCurrent(id) != 0 {
 				return skip("keys_busy")
 			}
 			var key models.AccessKey
@@ -369,7 +375,7 @@ func (s *Service) syncQuotaReset(ctx context.Context, event quotaResetEvent) (qu
 				}
 				var used int64
 				var err error
-				if settledNewWindow && start >= event.EndMS-event.Period*1000 && start >= now.Add(-time.Duration(current.Settings.RequestLogRetentionDays)*24*time.Hour).UnixMilli() && current.Settings.RequestLogRetentionDays > 0 {
+				if intent == nil && start >= event.EndMS-event.Period*1000 && start >= now.Add(-time.Duration(current.Settings.RequestLogRetentionDays)*24*time.Hour).UnixMilli() && current.Settings.RequestLogRetentionDays > 0 {
 					used, err = quotaResetLedgerSum(tx, id, start, end)
 				} else {
 					used, err = quotaResetLedgerSeed(tx, id, native, totalUsed, totalCount, intent, start, end, now, current.Settings.RequestLogRetentionDays)
@@ -468,7 +474,7 @@ func (s *Service) recoverQuotaResetSeeds(ctx context.Context, result quotaResetS
 			ids = append(ids, seed.AccessKeyID)
 		}
 	}
-	release, ok := s.quotaResetFence(ctx, ids)
+	release, ok := s.manager.Concurrency().BeginAccessKeyFence(ids)
 	if !ok {
 		return errors.New("quota reset recovery keys busy")
 	}

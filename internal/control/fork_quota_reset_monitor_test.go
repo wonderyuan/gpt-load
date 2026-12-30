@@ -98,15 +98,30 @@ func TestQuotaResetSyncDedicatedKeysTotalPreservedIncludingKey10(t *testing.T) {
 	for _, id := range []uint{all, multi, cross, inactive} {
 		untouched[id] = fixture.accessQuota.Snapshot(id, now)
 	}
-	// Native usage without a complete retained ledger is no longer permission
-	// to zero a key, including the formerly protected ID 10.
+	// A confirmed reset immediately rebases even while an old ticket is active.
+	// The total and unrelated periodic rule keep their usage.
+	release, ok := fixture.service.manager.Concurrency().TryAcquireRequest(selected, 0, 0)
+	if !ok {
+		t.Fatal("could not acquire existing request")
+	}
+	defer release()
+	ticket, decision := fixture.accessQuota.Admit(selected, now)
+	if !decision.Allowed {
+		t.Fatal(decision)
+	}
 	event := quotaResetTestEvent(t, fixture, groupID, credentialID, now)
 	result, err := fixture.service.syncQuotaReset(t.Context(), event)
-	if err != nil || result.Reason != "ledger_not_ready" || !result.Enabled || result.Keys != 0 {
+	if err != nil || result.Reason != "synced" || !result.Enabled || result.Keys != 10 {
 		t.Fatalf("sync = %#v, %v", result, err)
 	}
-	if after := fixture.accessQuota.Snapshot(selected, now); !reflect.DeepEqual(after, before) {
-		t.Fatal("missing ledger cleared Key 10")
+	after := fixture.accessQuota.Snapshot(selected, now)
+	if !reflect.DeepEqual(after.Rules[0], before.Rules[0]) || after.Rules[2].UsedNanoUSD != before.Rules[2].UsedNanoUSD {
+		t.Fatal("reset changed unrelated rules")
+	}
+	fixture.accessQuota.Complete(ticket, 7)
+	after = fixture.accessQuota.Snapshot(selected, now)
+	if after.Rules[0].UsedNanoUSD != before.Rules[0].UsedNanoUSD+7 || after.Rules[1].UsedNanoUSD != 0 || after.Rules[2].UsedNanoUSD != before.Rules[2].UsedNanoUSD+7 {
+		t.Fatalf("old ticket charged wrong rules: %#v", after.Rules)
 	}
 	for id, before := range untouched {
 		if after := fixture.accessQuota.Snapshot(id, now); !reflect.DeepEqual(after, before) {
