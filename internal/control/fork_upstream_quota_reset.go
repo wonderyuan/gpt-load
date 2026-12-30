@@ -42,7 +42,7 @@ func (s *Service) loadManualUpstreamResetWindow(tx *gorm.DB, source accessquota.
 	return sample, nil
 }
 
-// A confirmed replacement starts with no estimated amount. Keep a budget
+// A confirmed replacement inherits only its matched historical capacity. Keep a budget
 // already based on the same anchor unless a newer reset invalidated it.
 func resetUpstreamQuotaAnchor(old accessquota.UpstreamBudget, sample upstreamQuotaSample, nowMS, resetAtMS int64) (accessquota.UpstreamBudget, bool) {
 	if sample.observedAtMS < old.ObservedAtMS || sample.version < old.ObservationVersion ||
@@ -60,6 +60,12 @@ func resetUpstreamQuotaAnchor(old accessquota.UpstreamBudget, sample upstreamQuo
 	}
 	budget := newUpstreamQuotaAnchor(sample, nowMS)
 	budget.Status = "awaiting_estimate"
+	if sample.window.Unit == "percent" && old.Estimated {
+		budget.ReferenceNanoUSD = trustedUpstreamCapacity(old)
+		if budget.ReferenceNanoUSD > 0 {
+			budget = useUpstreamCapacityReference(budget)
+		}
+	}
 	if exhausted {
 		budget.Exhausted, budget.Status = true, "upstream_exhausted"
 	}

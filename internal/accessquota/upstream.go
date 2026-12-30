@@ -42,6 +42,7 @@ type UpstreamBudget struct {
 	ObservedAtMS       int64
 	UpdatedAtMS        int64
 	TotalNanoUSD       int64
+	ReferenceNanoUSD   int64
 	Estimated          bool
 	Status             string
 	Evidence           UpstreamBudgetEvidence `json:",omitempty,omitzero"`

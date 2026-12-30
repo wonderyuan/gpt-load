@@ -89,6 +89,7 @@ const amount = (value?: number) =>
           {{ t('accountQuotas.used') }} {{ estimate.estimated ? '≈' : ''
           }}{{ cycleAmount(estimate.used) }} / {{ estimate.estimated ? '≈' : ''
           }}{{ cycleAmount(estimate.total) }} {{ estimateUnit }}
+          <template v-if="estimate.method === 'historical_reference'"> · {{ t('accessKeys.upstreamHistoricalReference') }}</template>
           <template v-if="percent !== undefined">
             · {{ n(percent, { maximumFractionDigits: 1 }) }}%
           </template>

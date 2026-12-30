@@ -9,15 +9,19 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
 	"gpt-load/internal/accessquota"
+	app_errors "gpt-load/internal/platform/errors"
+	"gpt-load/internal/platform/response"
 	"gpt-load/internal/pricing"
 	"gpt-load/internal/state"
 	stateloader "gpt-load/internal/state/loader"
 	"gpt-load/internal/storage/models"
+	"strconv"
 )
 
 const (
@@ -154,7 +158,9 @@ func (s *Service) restoreUpstreamQuotas(ctx context.Context) error {
 			budget.StartedAtMS > 0 && budget.EndsAtMS-budget.StartedAtMS == entry.Source.PeriodSeconds*1000 &&
 			budget.StartedAtMS <= budget.ObservedAtMS && budget.ObservedAtMS <= budget.UpdatedAtMS && budget.UpdatedAtMS <= nowMS {
 			if !budget.Suspended && budget.TotalNanoUSD > 0 && !budget.Exhausted {
-				budget.Status = "last_trusted"
+				if budget.Status != "historical_reference" {
+					budget.Status = "last_trusted"
+				}
 			}
 			budgets[entry.Source] = budget
 		}
@@ -361,7 +367,8 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 	if status != "" {
 		return fallback(status), nil
 	}
-	if old.ObservedAtMS > sample.observedAtMS || old.ObservedAtMS == sample.observedAtMS && old.ObservationVersion == sample.version && !old.Suspended && (old.TotalNanoUSD > 0 || old.Exhausted) {
+	earlyUntrusted := source.Unit == "usd" && sample.window.Unit == "percent" && sample.window.Utilization != nil && *sample.window.Utilization < .10 && old.TotalNanoUSD > 0 && trustedUpstreamCapacity(old) == 0
+	if old.ObservedAtMS > sample.observedAtMS || !earlyUntrusted && old.ObservedAtMS == sample.observedAtMS && old.ObservationVersion == sample.version && !old.Suspended && (old.TotalNanoUSD > 0 || old.Exhausted) {
 		if nowMS < old.EndsAtMS {
 			return old, nil
 		}
@@ -372,6 +379,9 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 		return fallback("overlapping_window"), nil
 	}
 	current := newUpstreamQuotaAnchor(sample, nowMS)
+	if source.Unit == "usd" && sample.window.Unit == "percent" {
+		current.ReferenceNanoUSD = trustedUpstreamCapacity(old)
+	}
 	if sameWindow {
 		current.StartedAtMS, current.EndsAtMS = old.StartedAtMS, old.EndsAtMS
 	}
@@ -389,6 +399,9 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 		if sameWindow && old.TotalNanoUSD > 0 && !old.Suspended {
 			return upstreamQuotaFallback(old, nowMS, status)
 		}
+		if current.ReferenceNanoUSD > 0 {
+			return useUpstreamCapacityReference(current)
+		}
 		current.Status = status
 		if old.ObservedAtMS == sample.observedAtMS && old.ObservationVersion == sample.version {
 			current.UpdatedAtMS = old.UpdatedAtMS
@@ -397,6 +410,9 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 			return old
 		}
 		return current
+	}
+	if source.Unit == "usd" && sample.window.Unit == "percent" && sample.window.Utilization != nil && *sample.window.Utilization >= 0 && *sample.window.Utilization < 0.10 {
+		return useUpstreamCapacityReference(current), nil
 	}
 	if sample.window.Unit == "percent" && sample.window.Utilization == nil {
 		return insufficient("no_utilization"), nil
@@ -425,9 +441,36 @@ func (s *Service) evaluateUpstreamBudget(ctx context.Context, source accessquota
 	}
 	current.TotalNanoUSD, current.Estimated, current.Status = total, estimate.Estimated, "current"
 	if estimate.Method == "observed_ratio" {
+		current.ReferenceNanoUSD = total
 		current.Status = "approximate"
 	}
 	return current, nil
+}
+
+// Only a mature, matched USD estimate supplies a legacy reference. A low
+// utilization estimate from an older deployment must not become its own prior.
+func trustedUpstreamCapacity(old accessquota.UpstreamBudget) int64 {
+	if old.Suspended {
+		return 0
+	}
+	if old.ReferenceNanoUSD > 0 {
+		return old.ReferenceNanoUSD
+	}
+	ratio, err := strconv.ParseFloat(old.Evidence.UsedRatio, 64)
+	if err == nil && ratio >= .10 && old.Evidence.Basis == upstreamQuotaObservedCostBasis && old.Evidence.PaidSamples >= upstreamQuotaMinPaidSamples {
+		return old.TotalNanoUSD
+	}
+	return 0
+}
+
+func useUpstreamCapacityReference(budget accessquota.UpstreamBudget) accessquota.UpstreamBudget {
+	budget.TotalNanoUSD = budget.ReferenceNanoUSD
+	budget.Estimated = true
+	budget.Status = "historical_reference"
+	if budget.TotalNanoUSD <= 0 {
+		budget.Status = "low_utilization"
+	}
+	return budget
 }
 
 func newUpstreamQuotaAnchor(sample upstreamQuotaSample, nowMS int64) accessquota.UpstreamBudget {
@@ -464,7 +507,9 @@ func upstreamQuotaSameActiveAnchor(budget accessquota.UpstreamBudget, sample ups
 
 func upstreamQuotaFallback(old accessquota.UpstreamBudget, nowMS int64, status string) accessquota.UpstreamBudget {
 	if !old.Suspended && nowMS < old.EndsAtMS && old.TotalNanoUSD > 0 {
-		old.Status = "last_trusted:" + status
+		if old.Status != "historical_reference" {
+			old.Status = "last_trusted:" + status
+		}
 		return old
 	}
 	if old.EndsAtMS != 0 {
@@ -487,4 +532,89 @@ func upstreamLedgerAmount(estimate ForkAccountCycleEstimate) (int64, error) {
 		}
 	}
 	return 0, fmt.Errorf("invalid upstream total or unit")
+}
+
+// Set a previously verified capacity reference for one currently observed
+// early-cycle USD pool. It does not change any key rule or usage checkpoint.
+type upstreamCapacityReferenceRequest struct {
+	GroupID             uint   `json:"group_id"`
+	CredentialID        uint   `json:"credential_id"`
+	SourceID            string `json:"source_id"`
+	WindowID            string `json:"window_id"`
+	PeriodSeconds       int64  `json:"period_seconds"`
+	ExpectedWindowEndMS int64  `json:"expected_window_end_ms"`
+	TotalUSD            string `json:"total_usd"`
+}
+
+func (s *Server) handleUpstreamCapacityReference(c *gin.Context) {
+	var req upstreamCapacityReferenceRequest
+	if err := bindStrictJSON(c, &req); err != nil {
+		writeServiceError(c, "upstream_capacity_reference", app_errors.ErrValidation)
+		return
+	}
+	result, err := s.service.setUpstreamCapacityReference(c.Request.Context(), req)
+	if err != nil {
+		writeServiceError(c, "upstream_capacity_reference", err)
+		return
+	}
+	response.SuccessI18n(c, "common.success", result)
+}
+
+func (s *Service) setUpstreamCapacityReference(ctx context.Context, req upstreamCapacityReferenceRequest) (map[string]any, error) {
+	amount, err := pricing.ParseUSD(req.TotalUSD)
+	if err != nil || amount <= 0 || req.GroupID == 0 || req.CredentialID == 0 || req.WindowID == "" || req.ExpectedWindowEndMS <= 0 {
+		return nil, app_errors.ErrValidation
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var source accessquota.UpstreamSource
+	for candidate := range upstreamQuotaSources(s.manager.Current()) {
+		if candidate.GroupID == req.GroupID && candidate.CredentialID == req.CredentialID && candidate.SourceID == req.SourceID && candidate.WindowID == req.WindowID && candidate.PeriodSeconds == req.PeriodSeconds && candidate.Unit == "usd" {
+			if source.CredentialID != 0 {
+				return nil, app_errors.ErrValidation
+			}
+			source = candidate
+		}
+	}
+	if source.CredentialID == 0 {
+		return nil, app_errors.ErrValidation
+	}
+	var credential models.Credential
+	var observation models.CredentialObservation
+	if err := s.db.WithContext(ctx).Preload("Group").Where("id = ? AND group_id = ?", source.CredentialID, source.GroupID).Take(&credential).Error; err != nil {
+		return nil, err
+	}
+	if credential.Group == nil || !upstreamQuotaSourceMatches(source, credential, *credential.Group) {
+		return nil, app_errors.ErrValidation
+	}
+	if err := s.db.WithContext(ctx).Where("credential_id = ?", source.CredentialID).Take(&observation).Error; err != nil {
+		return nil, err
+	}
+	nowMS := s.now().UnixMilli()
+	sample, status := upstreamQuotaWindow(observation, credential, source, nowMS)
+	if status != "" || sample.window.Unit != "percent" || sample.window.Utilization == nil || *sample.window.Utilization < 0 || *sample.window.Utilization >= .10 || !quotaResetSameAnchor(sample.endMS, req.ExpectedWindowEndMS) {
+		return nil, app_errors.ErrValidation
+	}
+	pending, err := upstreamBudgetResetPending(s.db.WithContext(ctx), source, sample.observedAtMS)
+	if err != nil {
+		return nil, err
+	}
+	if pending {
+		return nil, app_errors.ErrValidation
+	}
+	budgets := s.accessQuota.UpstreamBudgets()
+	old := budgets[source]
+	if old.Suspended || old.Exhausted || !upstreamQuotaSameActiveAnchor(old, sample, nowMS) {
+		return nil, app_errors.ErrValidation
+	}
+	current := newUpstreamQuotaAnchor(sample, nowMS)
+	current.StartedAtMS, current.EndsAtMS = old.StartedAtMS, old.EndsAtMS
+	current.ReferenceNanoUSD = int64(amount)
+	current = useUpstreamCapacityReference(current)
+	budgets[source] = current
+	if err := saveUpstreamQuotaBudgets(s.db.WithContext(ctx), budgets); err != nil {
+		return nil, err
+	}
+	s.accessQuota.PublishUpstreamBudgets(budgets)
+	return map[string]any{"group_id": req.GroupID, "credential_id": req.CredentialID, "window_id": req.WindowID, "source_id": req.SourceID, "period_seconds": req.PeriodSeconds, "window_ends_at_ms": current.EndsAtMS, "total_usd": req.TotalUSD, "status": current.Status}, nil
 }

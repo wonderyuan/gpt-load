@@ -1,4 +1,5 @@
 export function upstreamQuotaState(status: string): string {
+  if (status === 'historical_reference') return 'accessKeys.upstreamHistoricalReference'
   if (status.startsWith('last_trusted')) return 'accessKeys.upstreamLastTrusted'
   if (status === 'current') return 'accessKeys.upstreamCurrent'
   if (status === 'approximate') return 'accessKeys.upstreamApproximate'

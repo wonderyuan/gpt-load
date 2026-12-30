@@ -58,7 +58,7 @@ func TestUpstreamQuotaApproximationRequiresUsableRatioAndPaidSamples(t *testing.
 		paid         int64
 		want         int64
 	}{
-		{"early window with enough samples", "approximate", .03, 8183, 8_016_000_000_000},
+		{"early window without reference", "fallback:low_utilization", .03, 8183, 12_000_000_000},
 		{"no utilization", "fallback:low_utilization", 0, 8183, 12_000_000_000},
 		{"no paid samples", "fallback:small_sample", .50, 0, 12_000_000_000},
 		{"invalid utilization", "fallback:invalid_utilization", 1.01, 8183, 12_000_000_000},
@@ -84,6 +84,39 @@ func TestUpstreamQuotaApproximationRequiresUsableRatioAndPaidSamples(t *testing.
 			if got := fixture.service.accessQuota.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != test.status || got.EffectiveLimitNanoUSD != want {
 				t.Fatalf("budget = %#v, status = %s; want %s / %d", got, got.UpstreamView.Status, test.status, want)
 			}
+			if test.ratio == .03 {
+				before := fixture.accessQuota.Snapshot(created.ID, now).Rules[0]
+				_, err := fixture.service.setUpstreamCapacityReference(t.Context(), upstreamCapacityReferenceRequest{GroupID: groupID, CredentialID: credentialID, WindowID: "provider-window", PeriodSeconds: 18000, ExpectedWindowEndMS: now.Add(time.Hour).UnixMilli(), TotalUSD: "100"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				after := fixture.accessQuota.Snapshot(created.ID, now).Rules[0]
+				if after.UsedNanoUSD != before.UsedNanoUSD || after.Revision != before.Revision || after.EffectiveLimitNanoUSD != 48_000_000_000 || after.UpstreamView.Status != "historical_reference" {
+					t.Fatalf("capacity reference changed usage or was not applied: %#v", after)
+				}
+				fixture.accessQuota.PublishUpstreamBudgets(nil)
+				if err := fixture.service.restoreUpstreamQuotas(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Minute)
+				seedUpstreamQuotaObservation(t, fixture, credentialID, now, now.Add(59*time.Minute), .09)
+				if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if got := fixture.accessQuota.Snapshot(created.ID, now).Rules[0]; got.EffectiveLimitNanoUSD != 48_000_000_000 || got.UpstreamView.Status != "historical_reference" {
+					t.Fatalf("early estimate replaced persisted reference: %#v", got)
+				}
+				now = now.Add(time.Minute)
+				seedUpstreamQuotaObservation(t, fixture, credentialID, now, now.Add(58*time.Minute), .10)
+				if err := fixture.service.refreshUpstreamQuotas(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if got := fixture.accessQuota.Snapshot(created.ID, now).Rules[0]; got.UpstreamView.Status != "approximate" || got.EffectiveLimitNanoUSD == 48_000_000_000 {
+					t.Fatalf("mature ratio did not recalibrate: %#v", got)
+				}
+
+			}
+
 		})
 	}
 }

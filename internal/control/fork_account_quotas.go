@@ -249,15 +249,37 @@ func (s *Service) readForkAccountQuotas(ctx context.Context, query forkAccountQu
 }
 
 func forkAccountCycleBudgetEstimates(estimates []ForkAccountCycleEstimate, budgets []upstreamQuotaCacheEntry, nowMS int64) []ForkAccountCycleEstimate {
+	filtered := estimates[:0]
 	for index, estimate := range estimates {
+		suppress := false
 		if estimate.Method != "observed_ratio" {
+			filtered = append(filtered, estimate)
 			continue
 		}
 		for _, entry := range budgets {
 			source, budget := entry.Source, entry.Budget
 			if source.WindowID != estimate.WindowID || source.SourceID != estimate.SourceID || source.Unit != estimate.Unit || source.PeriodSeconds != estimate.WindowSeconds ||
-				budget.Status != "approximate" || budget.TotalNanoUSD <= 0 || nowMS >= budget.EndsAtMS || nowMS-budget.ObservedAtMS > upstreamQuotaFreshness.Milliseconds() || !quotaResetSameAnchor(budget.EndsAtMS, estimate.ResetAtMS) {
+				nowMS >= budget.EndsAtMS || nowMS-budget.ObservedAtMS > upstreamQuotaFreshness.Milliseconds() || !quotaResetSameAnchor(budget.EndsAtMS, estimate.ResetAtMS) {
 				continue
+			}
+			if budget.Status == "low_utilization" && budget.TotalNanoUSD == 0 {
+				suppress = true
+				break
+			}
+			if budget.TotalNanoUSD <= 0 || (budget.Status != "approximate" && budget.Status != "historical_reference") {
+				continue
+			}
+			if budget.Status == "historical_reference" {
+				used, err := pricing.ParseUSD(estimate.Used)
+				if err != nil {
+					continue
+				}
+				estimate.Total = pricing.FormatUSD(pricing.NanoUSD(budget.TotalNanoUSD))
+				estimate.Remaining = pricing.FormatUSD(max(0, pricing.NanoUSD(budget.TotalNanoUSD)-used))
+				estimate.Method = "historical_reference"
+				estimate.Complete = false
+				estimates[index] = estimate
+				break
 			}
 			used, err := pricing.ParseUSD(budget.Evidence.PricedUSD)
 			if err != nil || int64(used) > budget.TotalNanoUSD {
@@ -269,8 +291,11 @@ func forkAccountCycleBudgetEstimates(estimates []ForkAccountCycleEstimate, budge
 			estimates[index] = estimate
 			break
 		}
+		if !suppress {
+			filtered = append(filtered, estimates[index])
+		}
 	}
-	return estimates
+	return filtered
 }
 
 // Detach every pointer on the path we redact. This projection must not mutate

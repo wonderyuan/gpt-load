@@ -59,7 +59,7 @@ export interface AccountCycleEstimate {
   total: string
   used: string
   remaining: string
-  method: 'provider' | 'fixed_plan' | 'observed_ratio'
+  method: 'provider' | 'fixed_plan' | 'observed_ratio' | 'historical_reference'
   estimated: boolean
   evidence?: UpstreamEvidence
 }
@@ -83,7 +83,7 @@ function readCycleEstimate(value: unknown): AccountCycleEstimate {
     total: decimal(raw.total),
     used: decimal(raw.used),
     remaining: decimal(raw.remaining),
-    method: oneOf(raw.method, ['provider', 'fixed_plan', 'observed_ratio']),
+    method: oneOf(raw.method, ['provider', 'fixed_plan', 'observed_ratio', 'historical_reference']),
     estimated: boolean(raw.estimated),
     ...(raw.evidence === undefined ? {} : { evidence: readUpstreamEvidence(raw.evidence) }),
   }

@@ -178,6 +178,7 @@ func (s *Server) HTTPModule() httproute.Module {
 			controlRoute("control.fork.home-overview", http.MethodGet, "/fork/home-overview", s.handleForkHomeOverview),
 			controlRoute("control.fork.account-quotas", http.MethodGet, "/fork/account-quotas", s.handleForkAccountQuotas),
 			controlRoute("control.fork.key-quotas", http.MethodGet, "/fork/key-quotas", s.handleForkKeyQuotas),
+			controlRoute("control.fork.upstream-capacity-reference", http.MethodPost, "/fork/upstream-capacity-reference", s.auditMutation(newMutationDescriptor("upstream_capacity_reference", "credential", staticMutationLocator("capacity_reference"))), s.handleUpstreamCapacityReference),
 			controlRoute("control.fork.reset-credits.reconcile", http.MethodPost, "/fork/reset-credits/:operationID/reconcile", s.auditMutation(newMutationDescriptor("reset_credit_reconcile", "reset_credit", resetCreditReconcileMutationLocator)), s.handleResetCreditReconcile),
 			controlRoute("control.fork.access-keys.cycle-repair", http.MethodPost, "/fork/access-keys/:id/cycle-repair", s.auditMutation(newMutationDescriptor("fork_key_cycle_repair", "access_key", accessKeyMutationLocator)), s.handleForkKeyCycleRepair),
 			controlRoute("control.fork.access-keys.quota-import", http.MethodPost, "/fork/access-keys/:id/quota-import",
